@@ -1,0 +1,137 @@
+"""Export processed Sky High samples to Unsloth Vision ShareGPT/messages JSONL format."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import shutil
+from collections import defaultdict
+from pathlib import Path
+from typing import Iterable
+
+from sky_high.dataset.prompts import SYSTEM_INSTRUCTION
+from sky_high.dataset.schema import ProcessedSample
+
+
+def sample_to_unsloth_message(sample: ProcessedSample, image_rel_path: str) -> dict[str, object]:
+    """Format a ProcessedSample as an Unsloth FastVisionModel conversational example."""
+    return {
+        "id": sample.sample_id,
+        "session_id": sample.session_id,
+        "app_name": sample.app_name,
+        "control_type": sample.control_type,
+        "target_bbox_norm": list(sample.target_bbox_norm),
+        "messages": [
+            {
+                "role": "system",
+                "content": [{"type": "text", "text": SYSTEM_INSTRUCTION}],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": image_rel_path},
+                    {"type": "text", "text": sample.prompt},
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": sample.target_point.to_compact_json()},
+                ],
+            },
+        ],
+    }
+
+
+def export_unsloth_dataset(
+    processed_dir: Path = Path("data/processed"),
+    export_dir: Path = Path("data/unsloth"),
+    val_ratio: float = 0.15,
+    seed: int = 42,
+) -> dict[str, int | str]:
+    """Split by session_id to avoid screenshot leakage and export Unsloth JSONL + images."""
+    processed_dir = Path(processed_dir)
+    export_dir = Path(export_dir)
+    samples_path = processed_dir / "samples.jsonl"
+    if not samples_path.exists():
+        raise FileNotFoundError(f"Processed samples file not found: {samples_path}")
+
+    samples = [
+        ProcessedSample.model_validate_json(line)
+        for line in samples_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    if not samples:
+        raise RuntimeError("No processed samples available to export.")
+
+    by_session: dict[str, list[ProcessedSample]] = defaultdict(list)
+    for sample in samples:
+        by_session[sample.session_id].append(sample)
+
+    session_ids = sorted(by_session.keys())
+    rng = random.Random(seed)
+    rng.shuffle(session_ids)
+
+    if len(session_ids) == 1:
+        # Single-session fallback: split samples within that session so val.jsonl is still non-empty
+        items = list(by_session[session_ids[0]])
+        rng.shuffle(items)
+        val_count = max(1, round(len(items) * val_ratio)) if len(items) > 1 else 0
+        val_samples = items[:val_count]
+        train_samples = items[val_count:]
+    else:
+        val_sess_count = max(1, round(len(session_ids) * val_ratio))
+        val_sessions = set(session_ids[:val_sess_count])
+        train_samples = [s for sid in session_ids if sid not in val_sessions for s in by_session[sid]]
+        val_samples = [s for sid in session_ids if sid in val_sessions for s in by_session[sid]]
+
+    export_images_dir = export_dir / "images"
+    export_images_dir.mkdir(parents=True, exist_ok=True)
+    copied: set[str] = set()
+
+    def _write_split(split_samples: list[ProcessedSample], out_file: Path) -> None:
+        with out_file.open("w", encoding="utf-8") as fh:
+            for sample in split_samples:
+                src_img = processed_dir / sample.image_path
+                dst_rel = f"images/{Path(sample.image_path).name}"
+                if sample.image_path not in copied and src_img.exists():
+                    shutil.copy2(src_img, export_dir / dst_rel)
+                    copied.add(sample.image_path)
+                record = sample_to_unsloth_message(sample, dst_rel)
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    train_path = export_dir / "train.jsonl"
+    val_path = export_dir / "val.jsonl"
+    _write_split(train_samples, train_path)
+    _write_split(val_samples, val_path)
+
+    return {
+        "train_samples": len(train_samples),
+        "val_samples": len(val_samples),
+        "unique_images": len(copied),
+        "train_jsonl": str(train_path),
+        "val_jsonl": str(val_path),
+    }
+
+
+def main(argv: Iterable[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Export processed samples to Unsloth Vision JSONL.")
+    parser.add_argument("--processed-dir", type=Path, default=Path("data/processed"))
+    parser.add_argument("--export-dir", type=Path, default=Path("data/unsloth"))
+    parser.add_argument("--val-ratio", type=float, default=0.15)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    summary = export_unsloth_dataset(
+        processed_dir=args.processed_dir,
+        export_dir=args.export_dir,
+        val_ratio=args.val_ratio,
+        seed=args.seed,
+    )
+    print(summary)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

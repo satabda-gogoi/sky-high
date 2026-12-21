@@ -1,0 +1,242 @@
+"""Compression-safe image preprocessor and [0, 1000] coordinate normalizer."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+from PIL import Image
+
+from sky_high.dataset.prompts import build_prompt
+from sky_high.dataset.schema import (
+    BoundingBox,
+    ProcessedSample,
+    RawSample,
+    normalize_bbox,
+    normalize_point,
+)
+
+
+@dataclass(frozen=True)
+class CompressionProfile:
+    """Controls image resizing, codec compression, and minimum viable target size."""
+
+    name: str
+    max_edge: int
+    image_format: str
+    quality: int
+    min_box_px: int = 8
+    roi_crop: bool = False
+    roi_size: int = 512
+
+
+PROFILES: dict[str, CompressionProfile] = {
+    "compact_768_webp65": CompressionProfile(
+        name="compact_768_webp65",
+        max_edge=768,
+        image_format="WEBP",
+        quality=65,
+        min_box_px=8,
+    ),
+    "small_640_jpeg60": CompressionProfile(
+        name="small_640_jpeg60",
+        max_edge=640,
+        image_format="JPEG",
+        quality=60,
+        min_box_px=8,
+    ),
+    "roi_512_webp70": CompressionProfile(
+        name="roi_512_webp70",
+        max_edge=512,
+        image_format="WEBP",
+        quality=70,
+        min_box_px=10,
+        roi_crop=True,
+        roi_size=512,
+    ),
+}
+
+
+def compute_resized_dims(width: int, height: int, max_edge: int) -> tuple[int, int]:
+    """Compute aspect-preserving dimensions capped at max_edge."""
+    longest = max(width, height)
+    if longest <= max_edge:
+        return width, height
+    scale = max_edge / longest
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+
+def compute_roi_window(
+    center_x: int,
+    center_y: int,
+    img_width: int,
+    img_height: int,
+    roi_size: int,
+) -> BoundingBox:
+    """Compute an image-clamped square RoI crop centered near (center_x, center_y)."""
+    crop_w = min(roi_size, img_width)
+    crop_h = min(roi_size, img_height)
+    left = max(0, min(center_x - crop_w // 2, img_width - crop_w))
+    top = max(0, min(center_y - crop_h // 2, img_height - crop_h))
+    return BoundingBox(left=left, top=top, right=left + crop_w, bottom=top + crop_h)
+
+
+def preprocess_dataset(
+    raw_dir: Path = Path("data/raw"),
+    processed_dir: Path = Path("data/processed"),
+    profile_name: str = "compact_768_webp65",
+) -> dict[str, object]:
+    """Convert raw UIA/recorder captures into compressed training images and normalized labels."""
+    if profile_name not in PROFILES:
+        raise ValueError(f"Unknown profile '{profile_name}'. Choose from: {sorted(PROFILES)}")
+    profile = PROFILES[profile_name]
+
+    raw_dir = Path(raw_dir)
+    processed_dir = Path(processed_dir)
+    records_path = raw_dir / "records.jsonl"
+    if not records_path.exists():
+        raise FileNotFoundError(f"Raw records file not found: {records_path}")
+
+    out_images_dir = processed_dir / "images"
+    out_images_dir.mkdir(parents=True, exist_ok=True)
+    out_jsonl = processed_dir / "samples.jsonl"
+
+    ext = "webp" if profile.image_format.upper() == "WEBP" else "jpg"
+    shared_image_cache: dict[str, tuple[str, int, int, int, float, float]] = {}
+
+    kept: list[ProcessedSample] = []
+    dropped_too_small = 0
+    missing_images = 0
+
+    for line in records_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        raw = RawSample.model_validate_json(line)
+        src_img_path = raw_dir / raw.image_path
+        if not src_img_path.exists():
+            missing_images += 1
+            continue
+
+        if profile.roi_crop:
+            with Image.open(src_img_path) as im:
+                rgb = im.convert("RGB")
+                roi_box = compute_roi_window(
+                    raw.click_point[0],
+                    raw.click_point[1],
+                    rgb.width,
+                    rgb.height,
+                    profile.roi_size,
+                )
+                cropped = rgb.crop((roi_box.left, roi_box.top, roi_box.right, roi_box.bottom))
+                target_w, target_h = compute_resized_dims(cropped.width, cropped.height, profile.max_edge)
+                if (target_w, target_h) != (cropped.width, cropped.height):
+                    cropped = cropped.resize((target_w, target_h), Image.Resampling.LANCZOS)
+                rel_out_img = f"images/{raw.sample_id}_{profile.name}.{ext}"
+                out_img_path = processed_dir / rel_out_img
+                cropped.save(out_img_path, format=profile.image_format, quality=profile.quality)
+                file_bytes = out_img_path.stat().st_size
+
+            scale_x = target_w / roi_box.width
+            scale_y = target_h / roi_box.height
+            local_box = raw.bbox.translate(-roi_box.left, -roi_box.top).clamp(roi_box.width, roi_box.height)
+            scaled_box = local_box.scale(scale_x, scale_y).clamp(target_w, target_h)
+            px = round((raw.click_point[0] - roi_box.left) * scale_x)
+            py = round((raw.click_point[1] - roi_box.top) * scale_y)
+        else:
+            cache_key = f"{raw.image_path}:{profile.name}"
+            if cache_key not in shared_image_cache:
+                with Image.open(src_img_path) as im:
+                    rgb = im.convert("RGB")
+                    orig_w, orig_h = rgb.size
+                    target_w, target_h = compute_resized_dims(orig_w, orig_h, profile.max_edge)
+                    if (target_w, target_h) != (orig_w, orig_h):
+                        rgb = rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
+                    rel_out_img = f"images/{Path(raw.image_path).stem}_{profile.name}.{ext}"
+                    out_img_path = processed_dir / rel_out_img
+                    rgb.save(out_img_path, format=profile.image_format, quality=profile.quality)
+                    file_bytes = out_img_path.stat().st_size
+                shared_image_cache[cache_key] = (
+                    rel_out_img,
+                    target_w,
+                    target_h,
+                    file_bytes,
+                    target_w / orig_w,
+                    target_h / orig_h,
+                )
+            rel_out_img, target_w, target_h, file_bytes, scale_x, scale_y = shared_image_cache[cache_key]
+            scaled_box = raw.bbox.scale(scale_x, scale_y).clamp(target_w, target_h)
+            px = round(raw.click_point[0] * scale_x)
+            py = round(raw.click_point[1] * scale_y)
+
+        # Quality gate: reject tiny controls obliterated by downscaling
+        if scaled_box.width < profile.min_box_px or scaled_box.height < profile.min_box_px:
+            dropped_too_small += 1
+            continue
+
+        px = max(0, min(target_w, px))
+        py = max(0, min(target_h, py))
+        prompt = build_prompt(
+            control_name=raw.control_name,
+            control_type=raw.control_type,
+            app_name=raw.app_name,
+            sample_id=raw.sample_id,
+        )
+        sample = ProcessedSample(
+            sample_id=raw.sample_id,
+            session_id=raw.session_id,
+            profile_name=profile.name,
+            image_path=rel_out_img,
+            image_width=target_w,
+            image_height=target_h,
+            file_size_bytes=file_bytes,
+            prompt=prompt,
+            target_point=normalize_point(px, py, target_w, target_h),
+            target_bbox_norm=normalize_bbox(scaled_box, target_w, target_h),
+            app_name=raw.app_name,
+            control_type=raw.control_type,
+            control_name=raw.control_name,
+        )
+        kept.append(sample)
+
+    with out_jsonl.open("w", encoding="utf-8") as fh:
+        for sample in kept:
+            fh.write(sample.model_dump_json() + "\n")
+
+    unique_sizes = {s.image_path: s.file_size_bytes for s in kept}
+    avg_kb = (sum(unique_sizes.values()) / len(unique_sizes) / 1024.0) if unique_sizes else 0.0
+    return {
+        "profile": profile.name,
+        "kept": len(kept),
+        "dropped_too_small": dropped_too_small,
+        "missing_images": missing_images,
+        "unique_images": len(unique_sizes),
+        "avg_image_kb": round(avg_kb, 2),
+        "output_jsonl": str(out_jsonl),
+    }
+
+
+def main(argv: Iterable[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Preprocess and compress Sky High dataset samples.")
+    parser.add_argument("--raw-dir", type=Path, default=Path("data/raw"))
+    parser.add_argument("--processed-dir", type=Path, default=Path("data/processed"))
+    parser.add_argument(
+        "--profile",
+        default="compact_768_webp65",
+        choices=sorted(PROFILES.keys()),
+        help="Resize + compression profile.",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    stats = preprocess_dataset(
+        raw_dir=args.raw_dir,
+        processed_dir=args.processed_dir,
+        profile_name=args.profile,
+    )
+    print(stats)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
