@@ -118,20 +118,40 @@ def extract_uia_controls(
     return results
 
 
-def _resolve_target_control(auto: object, target: str) -> tuple[object, str, str, BoundingBox | None, float]:
-    """Find the target UIA root control and window metadata."""
+def _resolve_target_controls(
+    auto: object,
+    target: str,
+) -> tuple[list[object], str, str, BoundingBox | None, float]:
+    """Find target UIA root control(s) and window metadata."""
     if target == "desktop":
-        desktop_ctrl = auto.Control(ClassName="Progman")
-        if not desktop_ctrl.Exists(0.5, 0.1):
-            desktop_ctrl = auto.GetRootControl()
-        return desktop_ctrl, "explorer.exe", "Desktop", None, 1.0
+        roots: list[object] = []
+        root = auto.GetRootControl()
+        for win in root.GetChildren():
+            cls = getattr(win, "ClassName", "") or ""
+            if cls in ("Progman", "WorkerW", "Shell_TrayWnd"):
+                roots.append(win)
+        if not roots:
+            roots.append(root)
+        return roots, "explorer.exe", "Desktop & Taskbar", None, 1.0
+
+    if target == "taskbar":
+        tray = auto.Control(ClassName="Shell_TrayWnd")
+        if tray.Exists(0.5, 0.1):
+            rect = getattr(tray, "BoundingRectangle", None)
+            bbox = (
+                BoundingBox(left=rect.left, top=rect.top, right=rect.right, bottom=rect.bottom)
+                if rect is not None and rect.right > rect.left and rect.bottom > rect.top
+                else None
+            )
+            return [tray], "explorer.exe", "Taskbar", bbox, 1.0
+        raise RuntimeError("Windows Taskbar (Shell_TrayWnd) was not found.")
 
     if target == "foreground":
         fg = get_foreground_window_info()
         ctrl = auto.GetForegroundControl()
         if fg is not None:
-            return ctrl, fg.app_name, fg.title, fg.bbox, fg.dpi_scale
-        return ctrl, "", getattr(ctrl, "Name", "") or "Foreground", None, 1.0
+            return [ctrl], fg.app_name, fg.title, fg.bbox, fg.dpi_scale
+        return [ctrl], "", getattr(ctrl, "Name", "") or "Foreground", None, 1.0
 
     # Substring title match among top-level windows
     root = auto.GetRootControl()
@@ -143,7 +163,7 @@ def _resolve_target_control(auto: object, target: str) -> tuple[object, str, str
             bbox = None
             if rect is not None and rect.right > rect.left and rect.bottom > rect.top:
                 bbox = BoundingBox(left=rect.left, top=rect.top, right=rect.right, bottom=rect.bottom)
-            return win, "", win_name, bbox, 1.0
+            return [win], "", win_name, bbox, 1.0
     raise RuntimeError(f"No top-level window matching '{target}' was found.")
 
 
@@ -167,7 +187,7 @@ def harvest_window(
     records_path = output_dir / "records.jsonl"
 
     with auto.UIAutomationInitializerInThread():
-        ctrl, app_name, window_title, window_bbox, dpi_scale = _resolve_target_control(auto, target)
+        ctrls, app_name, window_title, window_bbox, dpi_scale = _resolve_target_controls(auto, target)
         capture_region = None if (full_screen or window_bbox is None) else window_bbox
         cap = capture_screen(region=capture_region)
         cap_bbox = BoundingBox(
@@ -176,12 +196,19 @@ def harvest_window(
             right=cap.origin_x + cap.width,
             bottom=cap.origin_y + cap.height,
         )
-        controls = extract_uia_controls(
-            ctrl,
-            capture_bbox=cap_bbox,
-            max_depth=max_depth,
-            max_elements=max_elements,
-        )
+        controls: list[dict[str, object]] = []
+        for ctrl in ctrls:
+            remaining = max_elements - len(controls)
+            if remaining <= 0:
+                break
+            controls.extend(
+                extract_uia_controls(
+                    ctrl,
+                    capture_bbox=cap_bbox,
+                    max_depth=max_depth,
+                    max_elements=remaining,
+                )
+            )
 
     session_id = f"harv_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}_{uuid.uuid4().hex[:6]}"
     rel_image_path = f"images/{session_id}.png"
