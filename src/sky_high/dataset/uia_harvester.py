@@ -1,0 +1,251 @@
+"""Automated Windows UI Automation (UIA) tree harvester for zero-manual-labeling datasets."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterable
+
+from sky_high.capture import (
+    capture_screen,
+    enable_dpi_awareness,
+    get_foreground_window_info,
+    remap_bbox_to_crop,
+)
+from sky_high.dataset.schema import BoundingBox, RawSample
+
+INTERACTIVE_CONTROL_TYPES = frozenset(
+    {
+        "ButtonControl",
+        "CheckBoxControl",
+        "ComboBoxControl",
+        "EditControl",
+        "HyperlinkControl",
+        "ListItemControl",
+        "MenuItemControl",
+        "RadioButtonControl",
+        "SplitButtonControl",
+        "TabItemControl",
+        "TreeItemControl",
+    }
+)
+
+
+def extract_uia_controls(
+    root_control: object,
+    capture_bbox: BoundingBox,
+    max_depth: int = 8,
+    max_elements: int = 80,
+    min_size_px: int = 6,
+) -> list[dict[str, object]]:
+    """Walk a UIA subtree and return deduplicated visible interactive controls."""
+    results: list[dict[str, object]] = []
+    seen: set[tuple[str, str, int, int, int, int]] = set()
+    stack: list[tuple[object, int]] = [(root_control, 0)]
+
+    while stack and len(results) < max_elements:
+        ctrl, depth = stack.pop()
+        if depth > max_depth:
+            continue
+
+        try:
+            control_type = getattr(ctrl, "ControlTypeName", "") or ""
+            name = (getattr(ctrl, "Name", "") or "").strip()
+            automation_id = (getattr(ctrl, "AutomationId", "") or "").strip()
+            is_enabled = bool(getattr(ctrl, "IsEnabled", True))
+            is_offscreen = bool(getattr(ctrl, "IsOffscreen", False))
+            rect = getattr(ctrl, "BoundingRectangle", None)
+        except Exception:
+            continue
+
+        if (
+            control_type in INTERACTIVE_CONTROL_TYPES
+            and is_enabled
+            and not is_offscreen
+            and (name or automation_id)
+            and rect is not None
+        ):
+            try:
+                raw_box = BoundingBox(
+                    left=int(rect.left),
+                    top=int(rect.top),
+                    right=int(rect.right),
+                    bottom=int(rect.bottom),
+                )
+            except ValueError:
+                raw_box = None
+
+            if raw_box is not None:
+                local_box = remap_bbox_to_crop(raw_box, capture_bbox)
+                if (
+                    local_box is not None
+                    and local_box.width >= min_size_px
+                    and local_box.height >= min_size_px
+                ):
+                    label = name or automation_id
+                    dedup_key = (
+                        control_type,
+                        label,
+                        local_box.left,
+                        local_box.top,
+                        local_box.right,
+                        local_box.bottom,
+                    )
+                    if dedup_key not in seen:
+                        seen.add(dedup_key)
+                        results.append(
+                            {
+                                "control_name": label,
+                                "control_type": control_type,
+                                "automation_id": automation_id,
+                                "bbox": local_box,
+                            }
+                        )
+
+        if depth < max_depth:
+            try:
+                children = ctrl.GetChildren()
+            except Exception:
+                children = []
+            # Push in reverse so earlier siblings pop first
+            for child in reversed(children):
+                stack.append((child, depth + 1))
+
+    return results
+
+
+def _resolve_target_control(auto: object, target: str) -> tuple[object, str, str, BoundingBox | None, float]:
+    """Find the target UIA root control and window metadata."""
+    if target == "desktop":
+        desktop_ctrl = auto.Control(ClassName="Progman")
+        if not desktop_ctrl.Exists(0.5, 0.1):
+            desktop_ctrl = auto.GetRootControl()
+        return desktop_ctrl, "explorer.exe", "Desktop", None, 1.0
+
+    if target == "foreground":
+        fg = get_foreground_window_info()
+        ctrl = auto.GetForegroundControl()
+        if fg is not None:
+            return ctrl, fg.app_name, fg.title, fg.bbox, fg.dpi_scale
+        return ctrl, "", getattr(ctrl, "Name", "") or "Foreground", None, 1.0
+
+    # Substring title match among top-level windows
+    root = auto.GetRootControl()
+    needle = target.lower()
+    for win in root.GetChildren():
+        win_name = getattr(win, "Name", "") or ""
+        if needle in win_name.lower():
+            rect = getattr(win, "BoundingRectangle", None)
+            bbox = None
+            if rect is not None and rect.right > rect.left and rect.bottom > rect.top:
+                bbox = BoundingBox(left=rect.left, top=rect.top, right=rect.right, bottom=rect.bottom)
+            return win, "", win_name, bbox, 1.0
+    raise RuntimeError(f"No top-level window matching '{target}' was found.")
+
+
+def harvest_window(
+    target: str = "foreground",
+    output_dir: Path = Path("data/raw"),
+    full_screen: bool = False,
+    max_depth: int = 8,
+    max_elements: int = 80,
+) -> list[RawSample]:
+    """Capture one screenshot and extract labeled UIA controls into RawSample JSONL."""
+    if sys.platform != "win32":
+        raise RuntimeError("Windows UIA harvester requires Windows.")
+
+    import uiautomation as auto
+
+    enable_dpi_awareness()
+    output_dir = Path(output_dir)
+    images_dir = output_dir / "images"
+    images_dir.mkdir(parents=True, exist_ok=True)
+    records_path = output_dir / "records.jsonl"
+
+    with auto.UIAutomationInitializerInThread():
+        ctrl, app_name, window_title, window_bbox, dpi_scale = _resolve_target_control(auto, target)
+        capture_region = None if (full_screen or window_bbox is None) else window_bbox
+        cap = capture_screen(region=capture_region)
+        cap_bbox = BoundingBox(
+            left=cap.origin_x,
+            top=cap.origin_y,
+            right=cap.origin_x + cap.width,
+            bottom=cap.origin_y + cap.height,
+        )
+        controls = extract_uia_controls(
+            ctrl,
+            capture_bbox=cap_bbox,
+            max_depth=max_depth,
+            max_elements=max_elements,
+        )
+
+    session_id = f"harv_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    rel_image_path = f"images/{session_id}.png"
+    cap.image.save(output_dir / rel_image_path, format="PNG")
+    timestamp_utc = datetime.now(timezone.utc).isoformat()
+
+    samples: list[RawSample] = []
+    with records_path.open("a", encoding="utf-8") as fh:
+        for idx, item in enumerate(controls):
+            bbox: BoundingBox = item["bbox"]  # type: ignore[assignment]
+            sample = RawSample(
+                sample_id=f"{session_id}_{idx:03d}",
+                session_id=session_id,
+                timestamp_utc=timestamp_utc,
+                source_mode="uia_harvester",
+                image_path=rel_image_path,
+                image_width=cap.width,
+                image_height=cap.height,
+                origin_x=cap.origin_x,
+                origin_y=cap.origin_y,
+                dpi_scale=dpi_scale,
+                app_name=app_name,
+                window_title=window_title,
+                window_bbox=window_bbox,
+                control_name=str(item["control_name"]),
+                control_type=str(item["control_type"]),
+                automation_id=str(item["automation_id"]),
+                bbox=bbox,
+                click_point=bbox.center,
+            )
+            fh.write(sample.model_dump_json() + "\n")
+            samples.append(sample)
+
+    return samples
+
+
+def main(argv: Iterable[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Harvest labeled Windows UIA controls for Sky High.")
+    parser.add_argument(
+        "--target",
+        default="foreground",
+        help="Target to harvest: 'foreground', 'desktop', or a window title substring.",
+    )
+    parser.add_argument("--output-dir", type=Path, default=Path("data/raw"))
+    parser.add_argument("--full-screen", action="store_true", help="Capture full monitor instead of window crop.")
+    parser.add_argument("--max-depth", type=int, default=8)
+    parser.add_argument("--max-elements", type=int, default=80)
+    parser.add_argument("--delay", type=float, default=2.0, help="Seconds to wait before capture.")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.delay > 0:
+        print(f"Focusing target '{args.target}' in {args.delay:.1f}s...")
+        time.sleep(args.delay)
+
+    samples = harvest_window(
+        target=args.target,
+        output_dir=args.output_dir,
+        full_screen=args.full_screen,
+        max_depth=args.max_depth,
+        max_elements=args.max_elements,
+    )
+    print(f"Harvested {len(samples)} labeled controls into {args.output_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
