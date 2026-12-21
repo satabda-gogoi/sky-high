@@ -79,3 +79,40 @@ def test_extract_uia_controls_filters_and_deduplicates() -> None:
     assert controls[0]["bbox"] == BoundingBox(left=10, top=30, right=50, bottom=55)
     assert controls[1]["control_name"] == "SearchBox"
     assert controls[1]["bbox"] == BoundingBox(left=200, top=40, right=400, bottom=75)
+
+
+def test_extract_uia_controls_skips_full_window_button_and_box_duplicates() -> None:
+    root = _MockControl(
+        ControlTypeName="WindowControl",
+        Name="App",
+        BoundingRectangle=_Rect(0, 0, 1000, 800),
+        children=[
+            # Huge 98% wrapper button should be skipped (non-EditControl)
+            _MockControl(
+                ControlTypeName="ButtonControl",
+                Name="Wrapper",
+                BoundingRectangle=_Rect(0, 0, 995, 795),
+            ),
+            # Legitimate full-area EditControl (e.g., Notepad editor) should be kept
+            _MockControl(
+                ControlTypeName="EditControl",
+                Name="Text Editor",
+                BoundingRectangle=_Rect(0, 40, 1000, 800),
+            ),
+            # Two different labels at exact same bbox -> only first kept
+            _MockControl(
+                ControlTypeName="ButtonControl",
+                Name="Save",
+                BoundingRectangle=_Rect(20, 10, 80, 35),
+            ),
+            _MockControl(
+                ControlTypeName="MenuItemControl",
+                Name="Save Wrapper",
+                BoundingRectangle=_Rect(20, 10, 80, 35),
+            ),
+        ],
+    )
+    cap_box = BoundingBox(left=0, top=0, right=1000, bottom=800)
+    controls = extract_uia_controls(root, capture_bbox=cap_box, max_depth=4)
+    names = [c["control_name"] for c in controls]
+    assert names == ["Text Editor", "Save"]

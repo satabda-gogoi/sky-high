@@ -35,6 +35,26 @@ INTERACTIVE_CONTROL_TYPES = frozenset(
 )
 
 
+def minimize_all_windows() -> None:
+    """Minimize all open desktop windows via Shell.Application COM (Windows only)."""
+    if sys.platform != "win32":
+        return
+    import comtypes.client  # type: ignore[import-not-found]
+
+    shell = comtypes.client.CreateObject("Shell.Application")
+    shell.MinimizeAll()
+
+
+def restore_all_windows() -> None:
+    """Restore previously minimized desktop windows via Shell.Application COM."""
+    if sys.platform != "win32":
+        return
+    import comtypes.client  # type: ignore[import-not-found]
+
+    shell = comtypes.client.CreateObject("Shell.Application")
+    shell.UndoMinimizeAll()
+
+
 def extract_uia_controls(
     root_control: object,
     capture_bbox: BoundingBox,
@@ -44,8 +64,10 @@ def extract_uia_controls(
 ) -> list[dict[str, object]]:
     """Walk a UIA subtree and return deduplicated visible interactive controls."""
     results: list[dict[str, object]] = []
-    seen: set[tuple[str, str, int, int, int, int]] = set()
+    seen_labels: set[tuple[str, str, int, int, int, int]] = set()
+    seen_boxes: set[tuple[int, int, int, int]] = set()
     stack: list[tuple[object, int]] = [(root_control, 0)]
+    capture_area = max(1, capture_bbox.area)
 
     while stack and len(results) < max_elements:
         ctrl, depth = stack.pop()
@@ -54,8 +76,10 @@ def extract_uia_controls(
 
         try:
             control_type = getattr(ctrl, "ControlTypeName", "") or ""
-            name = (getattr(ctrl, "Name", "") or "").strip()
-            automation_id = (getattr(ctrl, "AutomationId", "") or "").strip()
+            raw_name = getattr(ctrl, "Name", "") or ""
+            raw_auto_id = getattr(ctrl, "AutomationId", "") or ""
+            name = " ".join(raw_name.split())
+            automation_id = " ".join(raw_auto_id.split())
             is_enabled = bool(getattr(ctrl, "IsEnabled", True))
             is_offscreen = bool(getattr(ctrl, "IsOffscreen", False))
             rect = getattr(ctrl, "BoundingRectangle", None)
@@ -86,17 +110,17 @@ def extract_uia_controls(
                     and local_box.width >= min_size_px
                     and local_box.height >= min_size_px
                 ):
+                    # Skip full-window wrappers unless it's an interactive EditControl
+                    if control_type != "EditControl" and local_box.area >= 0.95 * capture_area:
+                        local_box = None
+
+                if local_box is not None:
                     label = name or automation_id
-                    dedup_key = (
-                        control_type,
-                        label,
-                        local_box.left,
-                        local_box.top,
-                        local_box.right,
-                        local_box.bottom,
-                    )
-                    if dedup_key not in seen:
-                        seen.add(dedup_key)
+                    box_key = (local_box.left, local_box.top, local_box.right, local_box.bottom)
+                    dedup_key = (control_type, label, *box_key)
+                    if dedup_key not in seen_labels and box_key not in seen_boxes:
+                        seen_labels.add(dedup_key)
+                        seen_boxes.add(box_key)
                         results.append(
                             {
                                 "control_name": label,
@@ -173,6 +197,8 @@ def harvest_window(
     full_screen: bool = False,
     max_depth: int = 8,
     max_elements: int = 80,
+    minimize_others: bool = False,
+    settle_sec: float = 0.6,
 ) -> list[RawSample]:
     """Capture one screenshot and extract labeled UIA controls into RawSample JSONL."""
     if sys.platform != "win32":
@@ -186,29 +212,39 @@ def harvest_window(
     images_dir.mkdir(parents=True, exist_ok=True)
     records_path = output_dir / "records.jsonl"
 
-    with auto.UIAutomationInitializerInThread():
-        ctrls, app_name, window_title, window_bbox, dpi_scale = _resolve_target_controls(auto, target)
-        capture_region = None if (full_screen or window_bbox is None) else window_bbox
-        cap = capture_screen(region=capture_region)
-        cap_bbox = BoundingBox(
-            left=cap.origin_x,
-            top=cap.origin_y,
-            right=cap.origin_x + cap.width,
-            bottom=cap.origin_y + cap.height,
-        )
-        controls: list[dict[str, object]] = []
-        for ctrl in ctrls:
-            remaining = max_elements - len(controls)
-            if remaining <= 0:
-                break
-            controls.extend(
-                extract_uia_controls(
-                    ctrl,
-                    capture_bbox=cap_bbox,
-                    max_depth=max_depth,
-                    max_elements=remaining,
-                )
+    did_minimize = False
+    try:
+        if minimize_others:
+            minimize_all_windows()
+            did_minimize = True
+            time.sleep(settle_sec)
+
+        with auto.UIAutomationInitializerInThread():
+            ctrls, app_name, window_title, window_bbox, dpi_scale = _resolve_target_controls(auto, target)
+            capture_region = None if (full_screen or window_bbox is None) else window_bbox
+            cap = capture_screen(region=capture_region)
+            cap_bbox = BoundingBox(
+                left=cap.origin_x,
+                top=cap.origin_y,
+                right=cap.origin_x + cap.width,
+                bottom=cap.origin_y + cap.height,
             )
+            controls: list[dict[str, object]] = []
+            for ctrl in ctrls:
+                remaining = max_elements - len(controls)
+                if remaining <= 0:
+                    break
+                controls.extend(
+                    extract_uia_controls(
+                        ctrl,
+                        capture_bbox=cap_bbox,
+                        max_depth=max_depth,
+                        max_elements=remaining,
+                    )
+                )
+    finally:
+        if did_minimize:
+            restore_all_windows()
 
     session_id = f"harv_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}_{uuid.uuid4().hex[:6]}"
     rel_image_path = f"images/{session_id}.png"
@@ -257,6 +293,11 @@ def main(argv: Iterable[str] | None = None) -> int:
     parser.add_argument("--max-depth", type=int, default=8)
     parser.add_argument("--max-elements", type=int, default=80)
     parser.add_argument("--delay", type=float, default=2.0, help="Seconds to wait before capture.")
+    parser.add_argument(
+        "--minimize-others",
+        action="store_true",
+        help="Minimize open windows before capture and restore afterward (recommended for desktop).",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if args.delay > 0:
@@ -269,6 +310,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         full_screen=args.full_screen,
         max_depth=args.max_depth,
         max_elements=args.max_elements,
+        minimize_others=args.minimize_others,
     )
     print(f"Harvested {len(samples)} labeled controls into {args.output_dir}")
     return 0

@@ -33,6 +33,13 @@ class CompressionProfile:
 
 
 PROFILES: dict[str, CompressionProfile] = {
+    "compact_960_webp75": CompressionProfile(
+        name="compact_960_webp75",
+        max_edge=960,
+        image_format="WEBP",
+        quality=75,
+        min_box_px=8,
+    ),
     "compact_768_webp65": CompressionProfile(
         name="compact_768_webp65",
         max_edge=768,
