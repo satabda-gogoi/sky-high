@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sky-high"
+version = "0.1.0"
+description = "Sky High — Low-budget, low-latency Windows desktop automation and coordinate dataset pipeline"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = [
+    "mss>=9.0.1",
+    "pillow>=10.0.0",
+    "uiautomation>=2.0.18",
+    "pynput>=1.7.7",
+    "pydantic>=2.7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+llm = [
+    "google-genai>=1.0.0",
+]
+hf = [
+    "datasets>=2.19.0",
+]
+
+[project.scripts]
+sky-high-harvest = "sky_high.dataset.uia_harvester:main"
+sky-high-record = "sky_high.dataset.recorder:main"
+sky-high-preprocess = "sky_high.dataset.preprocessor:main"
+sky-high-export = "sky_high.dataset.export_unsloth:main"
+sky-high-verify = "sky_high.dataset.verify_dataset:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

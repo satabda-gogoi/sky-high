@@ -23,6 +23,16 @@ tmp/
 __pycache__/
 *.py[cod]
 .venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
 node_modules/
 dist/
 build/
+
+# Sky High local datasets, previews, and model weights (keep private screenshots out of Git!)
+data/
+outputs/
+models/
+*.gguf
+*.safetensors
