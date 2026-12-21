@@ -116,3 +116,42 @@ def test_extract_uia_controls_skips_full_window_button_and_box_duplicates() -> N
     controls = extract_uia_controls(root, capture_bbox=cap_box, max_depth=4)
     names = [c["control_name"] for c in controls]
     assert names == ["Text Editor", "Save"]
+
+
+def test_extract_uia_controls_uses_bfs_so_shallow_buttons_precede_deep_lists() -> None:
+    deep_items = [
+        _MockControl(
+            ControlTypeName="ListItemControl",
+            Name=f"Row {i}",
+            BoundingRectangle=_Rect(20, 60 + i * 25, 300, 80 + i * 25),
+        )
+        for i in range(10)
+    ]
+    root = _MockControl(
+        ControlTypeName="WindowControl",
+        Name="Save As",
+        BoundingRectangle=_Rect(0, 0, 800, 600),
+        children=[
+            _MockControl(
+                ControlTypeName="PaneControl",
+                Name="FileList",
+                BoundingRectangle=_Rect(10, 50, 700, 500),
+                children=deep_items,
+            ),
+            _MockControl(
+                ControlTypeName="ButtonControl",
+                Name="Save",
+                BoundingRectangle=_Rect(600, 540, 680, 575),
+            ),
+            _MockControl(
+                ControlTypeName="ButtonControl",
+                Name="Cancel",
+                BoundingRectangle=_Rect(700, 540, 780, 575),
+            ),
+        ],
+    )
+    cap_box = BoundingBox(left=0, top=0, right=800, bottom=600)
+    controls = extract_uia_controls(root, capture_bbox=cap_box, max_depth=4, max_elements=5)
+    names = [c["control_name"] for c in controls]
+    assert "Save" in names
+    assert "Cancel" in names

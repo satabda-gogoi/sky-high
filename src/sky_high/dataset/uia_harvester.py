@@ -6,11 +6,13 @@ import argparse
 import sys
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
 from sky_high.capture import (
+    _get_process_name,
     capture_screen,
     enable_dpi_awareness,
     get_foreground_window_info,
@@ -62,15 +64,15 @@ def extract_uia_controls(
     max_elements: int = 80,
     min_size_px: int = 6,
 ) -> list[dict[str, object]]:
-    """Walk a UIA subtree and return deduplicated visible interactive controls."""
+    """Walk a UIA subtree breadth-first (BFS) and return deduplicated interactive controls."""
     results: list[dict[str, object]] = []
     seen_labels: set[tuple[str, str, int, int, int, int]] = set()
     seen_boxes: set[tuple[int, int, int, int]] = set()
-    stack: list[tuple[object, int]] = [(root_control, 0)]
+    queue: deque[tuple[object, int]] = deque([(root_control, 0)])
     capture_area = max(1, capture_bbox.area)
 
-    while stack and len(results) < max_elements:
-        ctrl, depth = stack.pop()
+    while queue and len(results) < max_elements:
+        ctrl, depth = queue.popleft()
         if depth > max_depth:
             continue
 
@@ -135,9 +137,8 @@ def extract_uia_controls(
                 children = ctrl.GetChildren()
             except Exception:
                 children = []
-            # Push in reverse so earlier siblings pop first
-            for child in reversed(children):
-                stack.append((child, depth + 1))
+            for child in children:
+                queue.append((child, depth + 1))
 
     return results
 
@@ -169,6 +170,25 @@ def _resolve_target_controls(
             )
             return [tray], "explorer.exe", "Taskbar", bbox, 1.0
         raise RuntimeError("Windows Taskbar (Shell_TrayWnd) was not found.")
+
+    if target == "start":
+        root = auto.GetRootControl()
+        for win in root.GetChildren():
+            win_name = (getattr(win, "Name", "") or "").strip()
+            pid = int(getattr(win, "ProcessId", 0) or 0)
+            proc_name = _get_process_name(pid).lower() if pid else ""
+            if proc_name == "startmenuexperiencehost.exe" or win_name == "Start":
+                rect = getattr(win, "BoundingRectangle", None)
+                bbox = (
+                    BoundingBox(left=rect.left, top=rect.top, right=rect.right, bottom=rect.bottom)
+                    if rect is not None and rect.right > rect.left and rect.bottom > rect.top
+                    else None
+                )
+                return [win], "StartMenuExperienceHost.exe", "Start", bbox, 1.0
+        start_ctrl = auto.Control(Name="Start")
+        if start_ctrl.Exists(0.5, 0.1):
+            return [start_ctrl], "StartMenuExperienceHost.exe", "Start", None, 1.0
+        raise RuntimeError("Windows Start Menu window was not found.")
 
     if target == "foreground":
         fg = get_foreground_window_info()

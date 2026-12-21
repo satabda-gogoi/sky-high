@@ -44,11 +44,32 @@ def sample_to_unsloth_message(sample: ProcessedSample, image_rel_path: str) -> d
     }
 
 
+def _cap_repeated_labels(
+    samples: list[ProcessedSample],
+    max_per_label: int,
+    rng: random.Random,
+) -> list[ProcessedSample]:
+    """Limit overly repetitive (app, control_type, control_name) samples while keeping order."""
+    if max_per_label <= 0:
+        return samples
+    shuffled = list(samples)
+    rng.shuffle(shuffled)
+    counts: dict[tuple[str, str, str], int] = defaultdict(int)
+    kept: list[ProcessedSample] = []
+    for sample in shuffled:
+        key = (sample.app_name, sample.control_type, sample.control_name)
+        if counts[key] < max_per_label:
+            counts[key] += 1
+            kept.append(sample)
+    return kept
+
+
 def export_unsloth_dataset(
     processed_dir: Path = Path("data/processed"),
     export_dir: Path = Path("data/unsloth"),
     val_ratio: float = 0.15,
     seed: int = 42,
+    max_per_label: int = 0,
 ) -> dict[str, int | str]:
     """Split by session_id to avoid screenshot leakage and export Unsloth JSONL + images."""
     processed_dir = Path(processed_dir)
@@ -86,6 +107,11 @@ def export_unsloth_dataset(
         train_samples = [s for sid in session_ids if sid not in val_sessions for s in by_session[sid]]
         val_samples = [s for sid in session_ids if sid in val_sessions for s in by_session[sid]]
 
+    train_samples = _cap_repeated_labels(train_samples, max_per_label=max_per_label, rng=rng)
+    if max_per_label > 0:
+        val_cap = max(1, round(max_per_label * val_ratio / max(0.05, 1.0 - val_ratio)))
+        val_samples = _cap_repeated_labels(val_samples, max_per_label=val_cap, rng=rng)
+
     export_images_dir = export_dir / "images"
     export_images_dir.mkdir(parents=True, exist_ok=True)
     copied: set[str] = set()
@@ -121,6 +147,12 @@ def main(argv: Iterable[str] | None = None) -> int:
     parser.add_argument("--export-dir", type=Path, default=Path("data/unsloth"))
     parser.add_argument("--val-ratio", type=float, default=0.15)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--max-per-label",
+        type=int,
+        default=0,
+        help="Optional cap per (app, control_type, control_name) in train split (0 = unlimited).",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     summary = export_unsloth_dataset(
@@ -128,6 +160,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         export_dir=args.export_dir,
         val_ratio=args.val_ratio,
         seed=args.seed,
+        max_per_label=args.max_per_label,
     )
     print(summary)
     return 0

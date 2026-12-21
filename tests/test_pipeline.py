@@ -150,3 +150,44 @@ def test_augment_shifts_increases_diverse_views_and_preserves_session_split(tmp_
         seed=42,
     )
     assert export_stats["train_samples"] + export_stats["val_samples"] == 6
+
+
+def test_export_max_per_label_caps_repetitive_controls(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    processed_dir = tmp_path / "processed"
+    export_dir = tmp_path / "unsloth"
+    images_dir = raw_dir / "images"
+    images_dir.mkdir(parents=True, exist_ok=True)
+
+    rows = []
+    for i in range(6):
+        sess = f"sess_{i}"
+        rel = f"images/{sess}.png"
+        Image.new("RGB", (800, 600), color=(40, 50, 60)).save(raw_dir / rel)
+        box = BoundingBox(left=20, top=20, right=100, bottom=60)
+        rows.append(
+            RawSample(
+                sample_id=f"{sess}_tab",
+                session_id=sess,
+                timestamp_utc="2026-12-21T14:00:00Z",
+                source_mode="uia_harvester",
+                image_path=rel,
+                image_width=800,
+                image_height=600,
+                app_name="SearchApp.exe",
+                control_name="All",
+                control_type="TabItemControl",
+                bbox=box,
+                click_point=box.center,
+            )
+        )
+    (raw_dir / "records.jsonl").write_text("\n".join(r.model_dump_json() for r in rows) + "\n", encoding="utf-8")
+    preprocess_dataset(raw_dir=raw_dir, processed_dir=processed_dir, profile_name="compact_768_webp65")
+    stats = export_unsloth_dataset(
+        processed_dir=processed_dir,
+        export_dir=export_dir,
+        val_ratio=0.17,
+        seed=42,
+        max_per_label=2,
+    )
+    assert stats["train_samples"] == 2
