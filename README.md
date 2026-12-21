@@ -61,6 +61,36 @@ OpenAI has not open-sourced Skydive's desktop client or internal wire protocols.
 
 ---
 
+## Phase 1: Coordinate Fine-Tuning Dataset Pipeline (Windows)
+
+Sky High includes a Windows UI Automation (UIA) assisted dataset pipeline to build normalized `[0, 1000]` coordinate training datasets for tiny VLMs (**Qwen2.5-VL-3B** / **Qwen3-VL-2B** via **Unsloth**) without manual screenshot labeling:
+
+```powershell
+# 1. Create and activate venv (Python 3.10-3.13 recommended)
+uv venv .venv --python 3.12
+.\.venv\Scripts\Activate.ps1
+uv pip install -e ".[dev]"
+
+# 2. Harvest controls from Desktop, File Explorer, Windows Search, or Notepad
+sky-high-harvest --target foreground --delay 3
+
+# Or interactively record pre-click screenshots while using Windows apps (F9 pause, F10 stop)
+sky-high-record
+
+# 3. Resize/compress safely with [0..1000] coordinate normalization & tiny-icon filtering
+sky-high-preprocess --profile compact_768_webp65
+
+# 4. Visually verify crosshairs on compressed images (outputs to data/preview/)
+sky-high-verify
+
+# 5. Export session-split train/val JSONL for Unsloth Vision on Google Colab
+sky-high-export
+```
+
+See [training/train_unsloth_vision.py](./training/train_unsloth_vision.py) for the Google Colab QLoRA fine-tuning script. Note that `data/` is gitignored so personal desktop screenshots are never pushed to GitHub.
+
+---
+
 ## License
 
 Licensed under the [Apache License, Version 2.0](./LICENSE). See [NOTICE](./NOTICE) for attribution details.

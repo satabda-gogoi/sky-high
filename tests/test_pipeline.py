@@ -1,0 +1,126 @@
+"""End-to-end tests for compression preprocessing, quality gating, Unsloth export, and QA."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from PIL import Image
+
+from sky_high.dataset.export_unsloth import export_unsloth_dataset
+from sky_high.dataset.preprocessor import preprocess_dataset
+from sky_high.dataset.schema import BoundingBox, RawSample
+from sky_high.dataset.verify_dataset import render_preview_overlays
+
+
+def _write_synthetic_raw(raw_dir: Path) -> None:
+    images_dir = raw_dir / "images"
+    images_dir.mkdir(parents=True, exist_ok=True)
+    records_path = raw_dir / "records.jsonl"
+
+    samples: list[RawSample] = []
+    for sess_idx in range(3):
+        sess_id = f"harv_test_{sess_idx}"
+        img_rel = f"images/{sess_id}.png"
+        Image.new("RGB", (1536, 864), color=(30 + sess_idx * 10, 40, 50)).save(raw_dir / img_rel)
+
+        # Normal-sized File menu button (should survive 2x downscale to 768x432 -> 40x16 px)
+        normal_box = BoundingBox(left=40, top=30, right=120, bottom=62)
+        samples.append(
+            RawSample(
+                sample_id=f"{sess_id}_normal",
+                session_id=sess_id,
+                timestamp_utc="2026-12-21T13:00:00Z",
+                source_mode="uia_harvester",
+                image_path=img_rel,
+                image_width=1536,
+                image_height=864,
+                app_name="notepad.exe",
+                window_title="Untitled - Notepad",
+                control_name="File",
+                control_type="MenuItemControl",
+                bbox=normal_box,
+                click_point=normal_box.center,
+            )
+        )
+
+        # Tiny 10x10 icon (shrinks to 5x5 at 768px -> quality gate must reject!)
+        tiny_box = BoundingBox(left=300, top=300, right=310, bottom=310)
+        samples.append(
+            RawSample(
+                sample_id=f"{sess_id}_tiny",
+                session_id=sess_id,
+                timestamp_utc="2026-12-21T13:00:00Z",
+                source_mode="uia_harvester",
+                image_path=img_rel,
+                image_width=1536,
+                image_height=864,
+                app_name="notepad.exe",
+                window_title="Untitled - Notepad",
+                control_name="TinyIcon",
+                control_type="ButtonControl",
+                bbox=tiny_box,
+                click_point=tiny_box.center,
+            )
+        )
+
+    records_path.write_text("\n".join(s.model_dump_json() for s in samples) + "\n", encoding="utf-8")
+
+
+def test_preprocess_quality_gate_export_and_preview(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    processed_dir = tmp_path / "processed"
+    export_dir = tmp_path / "unsloth"
+    preview_dir = tmp_path / "preview"
+
+    _write_synthetic_raw(raw_dir)
+
+    stats = preprocess_dataset(
+        raw_dir=raw_dir,
+        processed_dir=processed_dir,
+        profile_name="compact_768_webp65",
+    )
+    assert stats["kept"] == 3
+    assert stats["dropped_too_small"] == 3
+    assert stats["unique_images"] == 3
+
+    export_stats = export_unsloth_dataset(
+        processed_dir=processed_dir,
+        export_dir=export_dir,
+        val_ratio=0.34,
+        seed=42,
+    )
+    assert export_stats["train_samples"] == 2
+    assert export_stats["val_samples"] == 1
+
+    train_lines = (export_dir / "train.jsonl").read_text(encoding="utf-8").splitlines()
+    val_lines = (export_dir / "val.jsonl").read_text(encoding="utf-8").splitlines()
+    train_sessions = {json.loads(line)["session_id"] for line in train_lines}
+    val_sessions = {json.loads(line)["session_id"] for line in val_lines}
+    assert train_sessions.isdisjoint(val_sessions)
+
+    first = json.loads(train_lines[0])
+    assert first["messages"][-1]["role"] == "assistant"
+    coords = json.loads(first["messages"][-1]["content"][0]["text"])
+    assert set(coords.keys()) == {"x", "y"}
+    assert 0 <= coords["x"] <= 1000
+    assert 0 <= coords["y"] <= 1000
+
+    qa_report = render_preview_overlays(processed_dir=processed_dir, preview_dir=preview_dir)
+    assert qa_report["previews_rendered"] == 3
+    assert len(list(preview_dir.glob("qa_*.png"))) == 3
+
+
+def test_roi_crop_preserves_tiny_icons(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    processed_dir = tmp_path / "processed"
+    _write_synthetic_raw(raw_dir)
+
+    stats = preprocess_dataset(
+        raw_dir=raw_dir,
+        processed_dir=processed_dir,
+        profile_name="roi_512_webp70",
+    )
+    # In native 512x512 RoI crop, 10x10 icon stays 10x10 px and passes min_box_px=10!
+    assert stats["kept"] == 6
+    assert stats["dropped_too_small"] == 0
