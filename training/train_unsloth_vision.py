@@ -88,9 +88,9 @@ def train(
     grad_accum: int,
 ) -> None:
     """Run Unsloth FastVisionModel QLoRA SFT on Sky High coordinate data."""
-    from trl import SFTConfig, SFTTrainer  # type: ignore[import-not-found]
     from unsloth import FastVisionModel, is_bf16_supported  # type: ignore[import-not-found]
     from unsloth.trainer import UnslothVisionDataCollator  # type: ignore[import-not-found]
+    from trl import SFTConfig, SFTTrainer  # type: ignore[import-not-found]
 
     train_data = load_unsloth_samples(data_dir / "train.jsonl", data_dir)
     if not train_data:
