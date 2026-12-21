@@ -152,6 +152,47 @@ def train(
     print(f"Saved LoRA adapter to {lora_dir}")
 
 
+def evaluate_val(model_path: Path, data_dir: Path) -> dict[str, float]:
+    """Run coordinate accuracy evaluation on data/unsloth/val.jsonl."""
+    from unsloth import FastVisionModel  # type: ignore[import-not-found]
+
+    val_data = load_unsloth_samples(data_dir / "val.jsonl", data_dir)
+    if not val_data:
+        raise RuntimeError(f"No validation samples found in {data_dir / 'val.jsonl'}")
+
+    model, tokenizer = FastVisionModel.from_pretrained(str(model_path), load_in_4bit=True)
+    FastVisionModel.for_inference(model)
+
+    valid_json = 0
+    in_bbox = 0
+    total_dist = 0.0
+    for item in val_data:
+        gt_coords = parse_predicted_coords(item["messages"][-1]["content"][0]["text"])
+        if gt_coords is None:
+            continue
+        user_messages = item["messages"][:-1]
+        input_text = tokenizer.apply_chat_template(user_messages, add_generation_prompt=True)
+        pil_img = user_messages[-1]["content"][0]["image"]
+        inputs = tokenizer(pil_img, input_text, add_special_tokens=False, return_tensors="pt").to("cuda")
+        output_ids = model.generate(**inputs, max_new_tokens=24, use_cache=True)
+        pred_text = tokenizer.decode(output_ids[0][inputs["input_ids"].shape[1] :], skip_special_tokens=True)
+        pred = parse_predicted_coords(pred_text)
+        res = score_prediction(pred, gt_coords, item.get("target_bbox_norm"))
+        valid_json += int(bool(res["valid_json"]))
+        in_bbox += int(bool(res["in_bbox"]))
+        total_dist += float(res["norm_distance"])
+
+    n = len(val_data)
+    metrics = {
+        "val_samples": float(n),
+        "valid_json_pct": round(100.0 * valid_json / n, 2),
+        "in_bbox_accuracy_pct": round(100.0 * in_bbox / n, 2),
+        "mean_norm_distance": round(total_dist / n, 2),
+    }
+    print(f"Validation metrics: {metrics}")
+    return metrics
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fine-tune tiny VLM for coordinate-only grounding via Unsloth.")
     parser.add_argument("--data-dir", type=Path, default=Path("data/unsloth"))
@@ -161,7 +202,12 @@ def main() -> int:
     parser.add_argument("--learning-rate", type=float, default=2e-4)
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--grad-accum", type=int, default=4)
+    parser.add_argument("--eval-val", action="store_true", help="Evaluate saved adapter on val.jsonl.")
     args = parser.parse_args()
+
+    if args.eval_val:
+        evaluate_val(args.output_dir / "lora_adapter", args.data_dir)
+        return 0
 
     train(
         data_dir=args.data_dir,

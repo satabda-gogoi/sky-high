@@ -124,3 +124,29 @@ def test_roi_crop_preserves_tiny_icons(tmp_path: Path) -> None:
     # In native 512x512 RoI crop, 10x10 icon stays 10x10 px and passes min_box_px=10!
     assert stats["kept"] == 6
     assert stats["dropped_too_small"] == 0
+
+
+def test_augment_shifts_increases_diverse_views_and_preserves_session_split(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    processed_dir = tmp_path / "processed"
+    export_dir = tmp_path / "unsloth"
+    _write_synthetic_raw(raw_dir)
+
+    stats = preprocess_dataset(
+        raw_dir=raw_dir,
+        processed_dir=processed_dir,
+        profile_name="compact_768_webp65",
+        augment_shifts=2,
+    )
+    # Original (3) + shift0 top-left (3) + shift1 bottom-right (0, since File is at (40,30))
+    assert stats["kept"] == 6
+    assert stats["dropped_out_of_crop"] == 3
+    assert stats["unique_images"] == 6
+
+    export_stats = export_unsloth_dataset(
+        processed_dir=processed_dir,
+        export_dir=export_dir,
+        val_ratio=0.34,
+        seed=42,
+    )
+    assert export_stats["train_samples"] + export_stats["val_samples"] == 6

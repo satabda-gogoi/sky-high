@@ -90,14 +90,38 @@ def compute_roi_window(
     return BoundingBox(left=left, top=top, right=left + crop_w, bottom=top + crop_h)
 
 
+def _compute_shift_crop(
+    img_width: int,
+    img_height: int,
+    variant_idx: int,
+) -> BoundingBox:
+    """Create a deterministic shifted 82% sub-crop to prevent coordinate memorization."""
+    crop_w = max(64, round(img_width * 0.82))
+    crop_h = max(64, round(img_height * 0.82))
+    max_dx = max(0, img_width - crop_w)
+    max_dy = max(0, img_height - crop_h)
+    # Deterministic corners/offsets across variants
+    offsets = (
+        (0, 0),
+        (max_dx, max_dy),
+        (max_dx, 0),
+        (0, max_dy),
+    )
+    dx, dy = offsets[variant_idx % len(offsets)]
+    return BoundingBox(left=dx, top=dy, right=dx + crop_w, bottom=dy + crop_h)
+
+
 def preprocess_dataset(
     raw_dir: Path = Path("data/raw"),
     processed_dir: Path = Path("data/processed"),
     profile_name: str = "compact_768_webp65",
+    augment_shifts: int = 0,
 ) -> dict[str, object]:
     """Convert raw UIA/recorder captures into compressed training images and normalized labels."""
     if profile_name not in PROFILES:
         raise ValueError(f"Unknown profile '{profile_name}'. Choose from: {sorted(PROFILES)}")
+    if augment_shifts < 0:
+        raise ValueError("augment_shifts must be >= 0")
     profile = PROFILES[profile_name]
 
     raw_dir = Path(raw_dir)
@@ -111,10 +135,11 @@ def preprocess_dataset(
     out_jsonl = processed_dir / "samples.jsonl"
 
     ext = "webp" if profile.image_format.upper() == "WEBP" else "jpg"
-    shared_image_cache: dict[str, tuple[str, int, int, int, float, float]] = {}
+    shared_image_cache: dict[str, tuple[str, int, int, int, float, float, BoundingBox]] = {}
 
     kept: list[ProcessedSample] = []
     dropped_too_small = 0
+    dropped_out_of_crop = 0
     missing_images = 0
 
     for line in records_path.read_text(encoding="utf-8").splitlines():
@@ -151,16 +176,56 @@ def preprocess_dataset(
             scaled_box = local_box.scale(scale_x, scale_y).clamp(target_w, target_h)
             px = round((raw.click_point[0] - roi_box.left) * scale_x)
             py = round((raw.click_point[1] - roi_box.top) * scale_y)
-        else:
-            cache_key = f"{raw.image_path}:{profile.name}"
+
+            if scaled_box.width < profile.min_box_px or scaled_box.height < profile.min_box_px:
+                dropped_too_small += 1
+                continue
+
+            px = max(0, min(target_w, px))
+            py = max(0, min(target_h, py))
+            kept.append(
+                ProcessedSample(
+                    sample_id=raw.sample_id,
+                    session_id=raw.session_id,
+                    profile_name=profile.name,
+                    image_path=rel_out_img,
+                    image_width=target_w,
+                    image_height=target_h,
+                    file_size_bytes=file_bytes,
+                    prompt=build_prompt(
+                        control_name=raw.control_name,
+                        control_type=raw.control_type,
+                        app_name=raw.app_name,
+                        sample_id=raw.sample_id,
+                    ),
+                    target_point=normalize_point(px, py, target_w, target_h),
+                    target_bbox_norm=normalize_bbox(scaled_box, target_w, target_h),
+                    app_name=raw.app_name,
+                    control_type=raw.control_type,
+                    control_name=raw.control_name,
+                )
+            )
+            continue
+
+        variants = [None] + list(range(augment_shifts))
+        for variant in variants:
+            suffix = "" if variant is None else f"_shift{variant}"
+            cache_key = f"{raw.image_path}:{profile.name}{suffix}"
             if cache_key not in shared_image_cache:
                 with Image.open(src_img_path) as im:
                     rgb = im.convert("RGB")
                     orig_w, orig_h = rgb.size
-                    target_w, target_h = compute_resized_dims(orig_w, orig_h, profile.max_edge)
-                    if (target_w, target_h) != (orig_w, orig_h):
+                    if variant is None:
+                        crop_box = BoundingBox(left=0, top=0, right=orig_w, bottom=orig_h)
+                    else:
+                        crop_box = _compute_shift_crop(orig_w, orig_h, variant)
+                        rgb = rgb.crop((crop_box.left, crop_box.top, crop_box.right, crop_box.bottom))
+
+                    crop_w, crop_h = rgb.size
+                    target_w, target_h = compute_resized_dims(crop_w, crop_h, profile.max_edge)
+                    if (target_w, target_h) != (crop_w, crop_h):
                         rgb = rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
-                    rel_out_img = f"images/{Path(raw.image_path).stem}_{profile.name}.{ext}"
+                    rel_out_img = f"images/{Path(raw.image_path).stem}_{profile.name}{suffix}.{ext}"
                     out_img_path = processed_dir / rel_out_img
                     rgb.save(out_img_path, format=profile.image_format, quality=profile.quality)
                     file_bytes = out_img_path.stat().st_size
@@ -169,43 +234,54 @@ def preprocess_dataset(
                     target_w,
                     target_h,
                     file_bytes,
-                    target_w / orig_w,
-                    target_h / orig_h,
+                    target_w / crop_w,
+                    target_h / crop_h,
+                    crop_box,
                 )
-            rel_out_img, target_w, target_h, file_bytes, scale_x, scale_y = shared_image_cache[cache_key]
-            scaled_box = raw.bbox.scale(scale_x, scale_y).clamp(target_w, target_h)
-            px = round(raw.click_point[0] * scale_x)
-            py = round(raw.click_point[1] * scale_y)
 
-        # Quality gate: reject tiny controls obliterated by downscaling
-        if scaled_box.width < profile.min_box_px or scaled_box.height < profile.min_box_px:
-            dropped_too_small += 1
-            continue
+            rel_out_img, target_w, target_h, file_bytes, scale_x, scale_y, crop_box = shared_image_cache[cache_key]
 
-        px = max(0, min(target_w, px))
-        py = max(0, min(target_h, py))
-        prompt = build_prompt(
-            control_name=raw.control_name,
-            control_type=raw.control_type,
-            app_name=raw.app_name,
-            sample_id=raw.sample_id,
-        )
-        sample = ProcessedSample(
-            sample_id=raw.sample_id,
-            session_id=raw.session_id,
-            profile_name=profile.name,
-            image_path=rel_out_img,
-            image_width=target_w,
-            image_height=target_h,
-            file_size_bytes=file_bytes,
-            prompt=prompt,
-            target_point=normalize_point(px, py, target_w, target_h),
-            target_bbox_norm=normalize_bbox(scaled_box, target_w, target_h),
-            app_name=raw.app_name,
-            control_type=raw.control_type,
-            control_name=raw.control_name,
-        )
-        kept.append(sample)
+            # Keep augmented sample only if target box stays fully inside the shifted crop
+            if variant is not None and (
+                raw.bbox.left < crop_box.left
+                or raw.bbox.top < crop_box.top
+                or raw.bbox.right > crop_box.right
+                or raw.bbox.bottom > crop_box.bottom
+            ):
+                dropped_out_of_crop += 1
+                continue
+
+            local_box = raw.bbox.translate(-crop_box.left, -crop_box.top)
+            scaled_box = local_box.scale(scale_x, scale_y).clamp(target_w, target_h)
+            if scaled_box.width < profile.min_box_px or scaled_box.height < profile.min_box_px:
+                dropped_too_small += 1
+                continue
+
+            px = max(0, min(target_w, round((raw.click_point[0] - crop_box.left) * scale_x)))
+            py = max(0, min(target_h, round((raw.click_point[1] - crop_box.top) * scale_y)))
+            sample_id = f"{raw.sample_id}{suffix}"
+            kept.append(
+                ProcessedSample(
+                    sample_id=sample_id,
+                    session_id=raw.session_id,
+                    profile_name=profile.name,
+                    image_path=rel_out_img,
+                    image_width=target_w,
+                    image_height=target_h,
+                    file_size_bytes=file_bytes,
+                    prompt=build_prompt(
+                        control_name=raw.control_name,
+                        control_type=raw.control_type,
+                        app_name=raw.app_name,
+                        sample_id=sample_id,
+                    ),
+                    target_point=normalize_point(px, py, target_w, target_h),
+                    target_bbox_norm=normalize_bbox(scaled_box, target_w, target_h),
+                    app_name=raw.app_name,
+                    control_type=raw.control_type,
+                    control_name=raw.control_name,
+                )
+            )
 
     with out_jsonl.open("w", encoding="utf-8") as fh:
         for sample in kept:
@@ -217,6 +293,7 @@ def preprocess_dataset(
         "profile": profile.name,
         "kept": len(kept),
         "dropped_too_small": dropped_too_small,
+        "dropped_out_of_crop": dropped_out_of_crop,
         "missing_images": missing_images,
         "unique_images": len(unique_sizes),
         "avg_image_kb": round(avg_kb, 2),
@@ -234,12 +311,19 @@ def main(argv: Iterable[str] | None = None) -> int:
         choices=sorted(PROFILES.keys()),
         help="Resize + compression profile.",
     )
+    parser.add_argument(
+        "--augment-shifts",
+        type=int,
+        default=0,
+        help="Number of shifted sub-crop variants per screenshot (0-4) to prevent coordinate memorization.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     stats = preprocess_dataset(
         raw_dir=args.raw_dir,
         processed_dir=args.processed_dir,
         profile_name=args.profile,
+        augment_shifts=args.augment_shifts,
     )
     print(stats)
     return 0
