@@ -191,3 +191,4 @@ def test_export_max_per_label_caps_repetitive_controls(tmp_path: Path) -> None:
         max_per_label=2,
     )
     assert stats["train_samples"] == 2
+    assert stats["val_samples"] >= 1

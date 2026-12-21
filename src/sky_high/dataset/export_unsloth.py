@@ -90,9 +90,8 @@ def export_unsloth_dataset(
     for sample in samples:
         by_session[sample.session_id].append(sample)
 
-    session_ids = sorted(by_session.keys())
     rng = random.Random(seed)
-    rng.shuffle(session_ids)
+    session_ids = sorted(by_session.keys())
 
     if len(session_ids) == 1:
         # Single-session fallback: split samples within that session so val.jsonl is still non-empty
@@ -102,8 +101,24 @@ def export_unsloth_dataset(
         val_samples = items[:val_count]
         train_samples = items[val_count:]
     else:
-        val_sess_count = max(1, round(len(session_ids) * val_ratio))
-        val_sessions = set(session_ids[:val_sess_count])
+        # Stratify session split by each session's primary app_name so all apps appear in val.jsonl
+        sessions_by_app: dict[str, list[str]] = defaultdict(list)
+        for sid in session_ids:
+            primary_app = by_session[sid][0].app_name or "unknown"
+            sessions_by_app[primary_app].append(sid)
+
+        val_sessions: set[str] = set()
+        for app_sids in sessions_by_app.values():
+            rng.shuffle(app_sids)
+            if len(app_sids) >= 2:
+                n_val = max(1, round(len(app_sids) * val_ratio))
+                n_val = min(n_val, len(app_sids) - 1)
+                val_sessions.update(app_sids[:n_val])
+
+        if not val_sessions:
+            rng.shuffle(session_ids)
+            val_sessions.add(session_ids[0])
+
         train_samples = [s for sid in session_ids if sid not in val_sessions for s in by_session[sid]]
         val_samples = [s for sid in session_ids if sid in val_sessions for s in by_session[sid]]
 
