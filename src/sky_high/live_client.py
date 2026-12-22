@@ -258,6 +258,7 @@ def _capture_once(
     scope: str,
     max_edge: int,
     quality: int,
+    image_format: str,
 ) -> tuple[EncodedFrame, float, str]:
     t0 = time.perf_counter()
     region = None
@@ -267,7 +268,7 @@ def _capture_once(
         if win is not None:
             region = win.bbox
             app_label = win.app_name or "foreground"
-    frame = capturer.grab_encoded(region=region, max_edge=max_edge, quality=quality)
+    frame = capturer.grab_encoded(region=region, max_edge=max_edge, quality=quality, image_format=image_format)
     cap_enc_ms = (time.perf_counter() - t0) * 1000.0
     return frame, cap_enc_ms, app_label
 
@@ -280,6 +281,7 @@ def run_benchmark(
     runs: int,
     max_edge: int,
     quality: int,
+    image_format: str,
 ) -> None:
     """Measure end-to-end local capture/encode + Colab network/inference latency."""
     cap_times: list[float] = []
@@ -290,7 +292,7 @@ def run_benchmark(
 
     for i in range(runs):
         t_start = time.perf_counter()
-        frame, cap_ms, _ = _capture_once(capturer, scope, max_edge, quality)
+        frame, cap_ms, _ = _capture_once(capturer, scope, max_edge, quality, image_format)
         t_net = time.perf_counter()
         res = client.ground(prompt, frame.webp_bytes)
         rtt_ms = (time.perf_counter() - t_net) * 1000.0
@@ -326,10 +328,12 @@ def main(argv: Iterable[str] | None = None) -> int:
     parser.add_argument("--delay", type=float, default=0.0, help="Seconds to wait before capturing (useful to switch windows).")
     parser.add_argument("--max-edge", type=int, default=960)
     parser.add_argument("--quality", type=int, default=75)
+    parser.add_argument("--format", choices=("jpeg", "webp"), default="jpeg", help="Transfer image codec (jpeg is faster to encode).")
     parser.add_argument("--execute", action="store_true", help="Actually click via Win32 SendInput (default is safe dry-run).")
     parser.add_argument("--benchmark", type=int, default=0, help="Run N live latency measurements without clicking.")
     parser.add_argument("--preview-dir", type=Path, default=Path("data/live_test"))
     parser.add_argument("--no-dxcam", action="store_true", help="Force persistent MSS capture instead of DXcam.")
+    parser.add_argument("--no-dxcam-async", action="store_true", help="Use synchronous DXcam grab() instead of ring buffer.")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if args.upload_adapter is not None:
@@ -338,14 +342,17 @@ def main(argv: Iterable[str] | None = None) -> int:
         if not args.prompt and args.benchmark <= 0:
             return 0
 
-    with FastScreenCapturer(prefer_dxcam=not args.no_dxcam) as capturer, LiveGrounderClient(args.url, args.token) as client:
+    with (
+        FastScreenCapturer(prefer_dxcam=not args.no_dxcam, async_dxcam=not args.no_dxcam_async) as capturer,
+        LiveGrounderClient(args.url, args.token) as client,
+    ):
         print(f"Capture backend: {capturer.backend_name} | Transport: {'WebSocket' if client._ws else 'HTTP'}")
 
         if args.benchmark > 0:
             bench_prompt = args.prompt or "Click the 'File' menu item"
             if args.delay > 0:
                 time.sleep(args.delay)
-            run_benchmark(capturer, client, bench_prompt, args.scope, args.benchmark, args.max_edge, args.quality)
+            run_benchmark(capturer, client, bench_prompt, args.scope, args.benchmark, args.max_edge, args.quality, args.format)
             return 0
 
         def _handle_one(prompt_text: str, idx: int) -> None:
@@ -356,7 +363,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 print("Aborted: Esc key pressed.")
                 return
             t0 = time.perf_counter()
-            frame, cap_ms, app_label = _capture_once(capturer, args.scope, args.max_edge, args.quality)
+            frame, cap_ms, app_label = _capture_once(capturer, args.scope, args.max_edge, args.quality, args.format)
             t_net = time.perf_counter()
             res = client.ground(prompt_text, frame.webp_bytes)
             rtt_ms = (time.perf_counter() - t_net) * 1000.0

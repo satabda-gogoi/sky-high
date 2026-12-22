@@ -6,6 +6,7 @@ Run on Colab behind a Cloudflare Quick Tunnel (`cloudflared tunnel --url http://
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -22,6 +23,7 @@ import zipfile
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
+import httpx
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -39,7 +41,21 @@ _INFER_LOCK = threading.Lock()
 _MODEL: Any = None
 _TOKENIZER: Any = None
 _ADAPTER_DIR: str = os.environ.get("SKY_HIGH_ADAPTER_DIR", "/content/sky_high_lora_v5")
+_VLLM_URL: str = os.environ.get("SKY_HIGH_VLLM_URL", "").strip().rstrip("/")
+_VLLM_MODEL: str = os.environ.get("SKY_HIGH_VLLM_MODEL", "sky_high_v5").strip()
+_VLLM_HTTP: httpx.Client | None = httpx.Client(timeout=30.0) if _VLLM_URL else None
 _AUTH_TOKEN: str = os.environ.get("SKY_HIGH_TOKEN") or secrets.token_urlsafe(24)
+
+
+def detect_image_mime(image_bytes: bytes) -> str:
+    """Detect JPEG vs WebP payload from magic bytes for OpenAI vision data URLs."""
+    if image_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    if image_bytes.startswith(b"\x89PNG"):
+        return "image/png"
+    return "image/webp"
 
 
 def get_auth_token() -> str:
@@ -55,21 +71,24 @@ def _check_bearer(auth_header: str | None) -> None:
 
 
 def load_model_sync(adapter_dir: Path) -> float:
-    """Load Unsloth 4-bit vision adapter and run 1 warmup pass to warm CUDA kernels."""
+    """Load merged FP16 model or 4-bit LoRA adapter and run 1 warmup pass."""
     global _MODEL, _TOKENIZER, _ADAPTER_DIR
     import torch
     from unsloth import FastVisionModel  # type: ignore[import-not-found]
 
-    if not (adapter_dir / "adapter_config.json").exists():
-        # Handle archives zipped with a single nested directory
+    is_merged = (adapter_dir / "config.json").exists() and not (adapter_dir / "adapter_config.json").exists()
+    if not is_merged and not (adapter_dir / "adapter_config.json").exists():
         nested = list(adapter_dir.glob("*/adapter_config.json"))
         if nested:
             adapter_dir = nested[0].parent
         else:
-            raise FileNotFoundError(f"adapter_config.json not found in {adapter_dir}")
+            raise FileNotFoundError(f"config.json / adapter_config.json not found in {adapter_dir}")
 
     t0 = time.perf_counter()
-    model, tokenizer = FastVisionModel.from_pretrained(str(adapter_dir), load_in_4bit=True)
+    if is_merged:
+        model, tokenizer = FastVisionModel.from_pretrained(str(adapter_dir), load_in_4bit=False, dtype=torch.float16)
+    else:
+        model, tokenizer = FastVisionModel.from_pretrained(str(adapter_dir), load_in_4bit=True)
     FastVisionModel.for_inference(model)
 
     # Warmup pass so the first live request avoids CUDA/JIT compile overhead
@@ -106,30 +125,78 @@ def run_inference_sync(model: Any, tokenizer: Any, pil_img: Image.Image, prompt:
     return {"x": coords[0], "y": coords[1], "raw_text": pred_text, "infer_ms": infer_ms}
 
 
-def _ground_webp_sync(webp_bytes: bytes, prompt: str) -> dict[str, Any]:
+def _ground_vllm_sync(image_bytes: bytes, prompt: str) -> dict[str, Any]:
+    assert _VLLM_HTTP is not None
+    mime = detect_image_mime(image_bytes)
+    b64 = base64.b64encode(image_bytes).decode("ascii")
+    formatted = format_grounding_prompt(prompt)
+    payload = {
+        "model": _VLLM_MODEL,
+        "temperature": 0.0,
+        "max_tokens": 20,
+        "messages": [
+            {"role": "system", "content": SYSTEM_INSTRUCTION},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                    {"type": "text", "text": formatted},
+                ],
+            },
+        ],
+    }
+    t0 = time.perf_counter()
+    resp = _VLLM_HTTP.post(f"{_VLLM_URL}/chat/completions", json=payload)
+    resp.raise_for_status()
+    infer_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    pred_text = resp.json()["choices"][0]["message"]["content"]
+    coords = parse_predicted_coords(pred_text)
+    if coords is None:
+        return {"error": f"Unparseable vLLM output: {pred_text!r}", "raw_text": pred_text, "infer_ms": infer_ms}
+    return {"x": coords[0], "y": coords[1], "raw_text": pred_text, "infer_ms": infer_ms}
+
+
+def _ground_webp_sync(image_bytes: bytes, prompt: str) -> dict[str, Any]:
+    if _VLLM_HTTP is not None:
+        return _ground_vllm_sync(image_bytes, prompt)
     with _STATE_LOCK:
         model = _MODEL
         tokenizer = _TOKENIZER
     if model is None or tokenizer is None:
-        raise RuntimeError("Model is not loaded yet. Upload adapter first via /upload-adapter/*.")
-    with Image.open(io.BytesIO(webp_bytes)) as im:
+        raise RuntimeError("Model is not loaded yet. Upload/mount adapter first.")
+    with Image.open(io.BytesIO(image_bytes)) as im:
         rgb = im.convert("RGB")
     return run_inference_sync(model, tokenizer, rgb, prompt)
 
 
 @app.on_event("startup")
 def _auto_load_if_present() -> None:
+    if _VLLM_URL:
+        return
     adapter_path = Path(_ADAPTER_DIR)
-    if (adapter_path / "adapter_config.json").exists() or list(adapter_path.glob("*/adapter_config.json")):
+    if (
+        (adapter_path / "config.json").exists()
+        or (adapter_path / "adapter_config.json").exists()
+        or list(adapter_path.glob("*/adapter_config.json"))
+    ):
         load_model_sync(adapter_path)
 
 
 @app.get("/health")
 def health() -> dict[str, Any]:
+    if _VLLM_HTTP is not None:
+        vllm_ready = False
+        try:
+            r = _VLLM_HTTP.get(f"{_VLLM_URL}/models", timeout=2.0)
+            vllm_ready = r.status_code == 200 and bool(r.json().get("data"))
+        except Exception:
+            vllm_ready = False
+        return {"status": "ok", "backend": "vllm", "model_loaded": vllm_ready, "model": _VLLM_MODEL}
+
     with _STATE_LOCK:
         loaded = _MODEL is not None
         adapter_dir = _ADAPTER_DIR
-    return {"status": "ok", "model_loaded": loaded, "adapter_dir": adapter_dir}
+    return {"status": "ok", "backend": "transformers", "model_loaded": loaded, "adapter_dir": adapter_dir}
 
 
 @app.post("/upload-adapter/chunk")

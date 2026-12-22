@@ -218,10 +218,13 @@ def encode_bgra_or_bgr_webp(
     origin_y: int,
     max_edge: int = 960,
     quality: int = 75,
+    image_format: str = "webp",
 ) -> EncodedFrame:
-    """Resize a BGR/BGRA NumPy array and encode directly to WebP bytes via OpenCV (or PIL fallback)."""
+    """Resize a BGR/BGRA NumPy array and encode directly to WebP or JPEG bytes via OpenCV (or PIL fallback)."""
     height, width = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
     target_w, target_h = _resize_dims(width, height, max_edge)
+    fmt = image_format.strip().lower()
+    is_jpeg = fmt in {"jpg", "jpeg"}
 
     try:
         import cv2  # type: ignore[import-not-found]
@@ -229,7 +232,10 @@ def encode_bgra_or_bgr_webp(
         img = frame_bgr[:, :, :3] if frame_bgr.shape[2] == 4 else frame_bgr
         if (target_w, target_h) != (width, height):
             img = cv2.resize(img, (target_w, target_h), interpolation=cv2.INTER_AREA)
-        ok, buf = cv2.imencode(".webp", img, [int(cv2.IMWRITE_WEBP_QUALITY), quality])
+        if is_jpeg:
+            ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        else:
+            ok, buf = cv2.imencode(".webp", img, [int(cv2.IMWRITE_WEBP_QUALITY), quality])
         if ok:
             return EncodedFrame(
                 webp_bytes=buf.tobytes(),
@@ -239,7 +245,7 @@ def encode_bgra_or_bgr_webp(
                 region_height=height,
                 encoded_width=target_w,
                 encoded_height=target_h,
-                backend="cv2",
+                backend=f"cv2:{'jpg' if is_jpeg else 'webp'}",
             )
     except ImportError:
         pass
@@ -250,7 +256,7 @@ def encode_bgra_or_bgr_webp(
     if (target_w, target_h) != (width, height):
         pil_img = pil_img.resize((target_w, target_h), Image.Resampling.LANCZOS)
     out = io.BytesIO()
-    pil_img.save(out, format="WEBP", quality=quality)
+    pil_img.save(out, format="JPEG" if is_jpeg else "WEBP", quality=quality)
     return EncodedFrame(
         webp_bytes=out.getvalue(),
         origin_x=origin_x,
@@ -259,18 +265,19 @@ def encode_bgra_or_bgr_webp(
         region_height=height,
         encoded_width=target_w,
         encoded_height=target_h,
-        backend="pillow",
+        backend=f"pillow:{'jpg' if is_jpeg else 'webp'}",
     )
 
 
 class FastScreenCapturer:
     """Low-latency Windows screen capturer using DXcam (GPU Desktop Duplication) with persistent MSS fallback."""
 
-    def __init__(self, prefer_dxcam: bool = True, monitor_index: int = 1) -> None:
+    def __init__(self, prefer_dxcam: bool = True, monitor_index: int = 1, async_dxcam: bool = True) -> None:
         enable_dpi_awareness()
         self.monitor_index = monitor_index
         self.backend_name = "mss"
         self._dxcam_cam: Any = None
+        self._dxcam_async = False
         self._last_dxcam_frame: Any = None
         self._sct: Any = None
 
@@ -283,6 +290,12 @@ class FastScreenCapturer:
                 if cam is not None:
                     self._dxcam_cam = cam
                     self.backend_name = "dxcam"
+                    if async_dxcam:
+                        try:
+                            cam.start(target_fps=30, video_mode=True)
+                            self._dxcam_async = True
+                        except Exception:
+                            self._dxcam_async = False
             except Exception:
                 self._dxcam_cam = None
 
@@ -299,9 +312,15 @@ class FastScreenCapturer:
         """Release underlying capture handles cleanly."""
         if self._dxcam_cam is not None:
             try:
+                if self._dxcam_async:
+                    try:
+                        self._dxcam_cam.stop()
+                    except Exception:
+                        pass
                 del self._dxcam_cam
             finally:
                 self._dxcam_cam = None
+                self._dxcam_async = False
         if self._sct is not None:
             try:
                 self._sct.close()
@@ -318,18 +337,21 @@ class FastScreenCapturer:
         region: BoundingBox | None = None,
         max_edge: int = 960,
         quality: int = 75,
+        image_format: str = "webp",
     ) -> EncodedFrame:
-        """Capture full monitor or screen-space region and encode directly to compressed WebP."""
+        """Capture full monitor or screen-space region and encode directly to compressed WebP/JPEG."""
         if self._dxcam_cam is not None:
             try:
                 import numpy as np  # type: ignore[import-not-found]
 
-                frame = self._dxcam_cam.grab()
-                if frame is None:
-                    frame = self._last_dxcam_frame
-                if frame is None:
-                    # One quick retry if first DXGI frame was blank
+                if self._dxcam_async:
+                    frame = self._dxcam_cam.get_latest_frame()
+                else:
                     frame = self._dxcam_cam.grab()
+                    if frame is None:
+                        frame = self._last_dxcam_frame
+                    if frame is None:
+                        frame = self._dxcam_cam.grab()
                 if frame is not None:
                     self._last_dxcam_frame = frame
                     h, w = int(frame.shape[0]), int(frame.shape[1])
@@ -339,9 +361,13 @@ class FastScreenCapturer:
                         x2 = max(x1 + 1, min(w, region.right))
                         y2 = max(y1 + 1, min(h, region.bottom))
                         cropped = np.ascontiguousarray(frame[y1:y2, x1:x2])
-                        encoded = encode_bgra_or_bgr_webp(cropped, x1, y1, max_edge=max_edge, quality=quality)
+                        encoded = encode_bgra_or_bgr_webp(
+                            cropped, x1, y1, max_edge=max_edge, quality=quality, image_format=image_format
+                        )
                     else:
-                        encoded = encode_bgra_or_bgr_webp(frame, 0, 0, max_edge=max_edge, quality=quality)
+                        encoded = encode_bgra_or_bgr_webp(
+                            frame, 0, 0, max_edge=max_edge, quality=quality, image_format=image_format
+                        )
                     return EncodedFrame(
                         webp_bytes=encoded.webp_bytes,
                         origin_x=encoded.origin_x,
@@ -354,7 +380,13 @@ class FastScreenCapturer:
                     )
             except Exception:
                 # Fall back seamlessly to persistent MSS if DXGI resets or fails
+                if self._dxcam_async and self._dxcam_cam is not None:
+                    try:
+                        self._dxcam_cam.stop()
+                    except Exception:
+                        pass
                 self._dxcam_cam = None
+                self._dxcam_async = False
                 self.backend_name = "mss"
 
         import numpy as np  # type: ignore[import-not-found]
@@ -383,6 +415,7 @@ class FastScreenCapturer:
             grab_box["top"],
             max_edge=max_edge,
             quality=quality,
+            image_format=image_format,
         )
         return EncodedFrame(
             webp_bytes=encoded.webp_bytes,

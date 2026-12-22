@@ -51,6 +51,12 @@ def test_encode_bgra_or_bgr_webp_and_preview(tmp_path: Path) -> None:
     preview = save_crosshair_preview(encoded.webp_bytes, 500, 500, tmp_path / "preview.png", label="ok")
     assert preview.exists()
 
+    jpeg_encoded = encode_bgra_or_bgr_webp(arr, origin_x=0, origin_y=0, max_edge=960, quality=75, image_format="jpeg")
+    assert jpeg_encoded.webp_bytes.startswith(b"\xff\xd8\xff")
+    assert "jpg" in jpeg_encoded.backend
+    with Image.open(io.BytesIO(jpeg_encoded.webp_bytes)) as im_jpg:
+        assert im_jpg.size == (960, 540)
+
 
 def test_parse_predicted_coords_clamps_bounds() -> None:
     assert parse_predicted_coords('{"x": 1200, "y": -5}') == (1000, 0)
