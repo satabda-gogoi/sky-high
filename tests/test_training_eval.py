@@ -73,16 +73,19 @@ def test_load_unsloth_samples_deduplicates_images_and_keeps_app_name(tmp_path: P
 def test_summarize_eval_results_overall_and_per_app() -> None:
     summary = summarize_eval_results(
         [
-            {"app_name": "notepad.exe", "valid_json": True, "in_bbox": True, "norm_distance": 10.0},
-            {"app_name": "notepad.exe", "valid_json": True, "in_bbox": False, "norm_distance": 30.0},
-            {"app_name": "explorer.exe", "valid_json": False, "in_bbox": False, "norm_distance": 100.0},
-        ]
+            {"id": "1", "app_name": "notepad.exe", "prompt": "P1", "gt_point": [10, 10], "pred_point": [15, 15], "valid_json": True, "in_bbox": True, "norm_distance": 10.0},
+            {"id": "2", "app_name": "notepad.exe", "prompt": "P2", "gt_point": [20, 20], "pred_point": [50, 20], "valid_json": True, "in_bbox": False, "norm_distance": 30.0},
+            {"id": "3", "app_name": "explorer.exe", "prompt": "P3", "gt_point": [100, 100], "pred_point": None, "valid_json": False, "in_bbox": False, "norm_distance": 100.0},
+        ],
+        top_k_misses=1,
     )
     assert summary["val_samples"] == 3.0
     assert summary["valid_json_pct"] == 66.67
     assert summary["in_bbox_accuracy_pct"] == 33.33
     assert summary["per_app"]["notepad.exe"]["in_bbox_accuracy_pct"] == 50.0
     assert summary["per_app"]["explorer.exe"]["valid_json_pct"] == 0.0
+    assert len(summary["worst_misses"]) == 1
+    assert summary["worst_misses"][0]["id"] == "3"
 
 
 def test_build_collator_kwargs_and_parse_args() -> None:
@@ -92,8 +95,10 @@ def test_build_collator_kwargs_and_parse_args() -> None:
     assert "<|im_start|>assistant" in kwargs["response_part"]
     assert build_collator_kwargs(False) == {}
 
-    args = parse_args(["--max-steps", "0", "--num-epochs", "3", "--lora-r", "32", "--no-train-on-responses-only"])
+    args = parse_args(["--max-steps", "0", "--num-epochs", "3", "--lora-r", "32", "--rslora", "--warmup-ratio", "0.08", "--no-train-on-responses-only"])
     assert args.max_steps == 0
     assert args.num_epochs == 3.0
     assert args.lora_r == 32
+    assert args.rslora is True
+    assert args.warmup_ratio == 0.08
     assert args.no_train_on_responses_only is True
