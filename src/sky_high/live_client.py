@@ -165,7 +165,10 @@ def upload_adapter_chunked(
                 elapsed = max(0.01, time.perf_counter() - t0)
                 sent_mb = ((idx * chunk_bytes) + len(chunk)) / (1024 * 1024)
                 total_mb = total_size / (1024 * 1024)
-                print(f"Uploaded chunk {idx + 1}/{total_chunks} ({sent_mb:.1f}/{total_mb:.1f} MB, {sent_mb / elapsed:.1f} MB/s)")
+                print(
+                    f"Uploaded chunk {idx + 1}/{total_chunks} ({sent_mb:.1f}/{total_mb:.1f} MB, {sent_mb / elapsed:.1f} MB/s)",
+                    flush=True,
+                )
 
         print("Finalizing & warming up v5 model on Colab GPU...")
         fin = client.post(

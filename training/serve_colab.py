@@ -120,7 +120,7 @@ def _ground_webp_sync(webp_bytes: bytes, prompt: str) -> dict[str, Any]:
 @app.on_event("startup")
 def _auto_load_if_present() -> None:
     adapter_path = Path(_ADAPTER_DIR)
-    if (adapter_path / "adapter_config.json").exists():
+    if (adapter_path / "adapter_config.json").exists() or list(adapter_path.glob("*/adapter_config.json")):
         load_model_sync(adapter_path)
 
 
