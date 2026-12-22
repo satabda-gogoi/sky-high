@@ -192,3 +192,82 @@ def test_export_max_per_label_caps_repetitive_controls(tmp_path: Path) -> None:
     )
     assert stats["train_samples"] == 2
     assert stats["val_samples"] >= 1
+
+
+def test_visibility_gate_drops_blank_boxes_and_unrendered_frames(tmp_path: Path) -> None:
+    from PIL import ImageDraw
+
+    raw_dir = tmp_path / "raw"
+    processed_dir = tmp_path / "processed"
+    (raw_dir / "images").mkdir(parents=True, exist_ok=True)
+
+    # Frame 1: one textured visible box + one solid-flat invisible box (50% visible -> kept frame, drops flat box)
+    im1 = Image.new("RGB", (800, 600), color=(20, 20, 20))
+    draw = ImageDraw.Draw(im1)
+    draw.rectangle((40, 40, 140, 80), fill=(220, 220, 220), outline=(255, 255, 255))
+    draw.line((50, 50, 130, 70), fill=(10, 10, 10), width=3)
+    im1.save(raw_dir / "images/partial.png")
+
+    # Frame 2: completely flat unrendered frame (0/2 visible -> drops entire frame)
+    Image.new("RGB", (800, 600), color=(25, 25, 25)).save(raw_dir / "images/blank.png")
+
+    vis_box = BoundingBox(left=35, top=35, right=145, bottom=85)
+    flat_box = BoundingBox(left=400, top=400, right=520, bottom=450)
+    samples = [
+        RawSample(
+            sample_id="p_vis",
+            session_id="s_partial",
+            timestamp_utc="2026-12-22T06:00:00Z",
+            source_mode="uia_harvester",
+            image_path="images/partial.png",
+            image_width=800,
+            image_height=600,
+            app_name="explorer.exe",
+            control_name="VisibleBtn",
+            control_type="ButtonControl",
+            bbox=vis_box,
+            click_point=vis_box.center,
+        ),
+        RawSample(
+            sample_id="p_flat",
+            session_id="s_partial",
+            timestamp_utc="2026-12-22T06:00:00Z",
+            source_mode="uia_harvester",
+            image_path="images/partial.png",
+            image_width=800,
+            image_height=600,
+            app_name="explorer.exe",
+            control_name="BlankPane",
+            control_type="ListItemControl",
+            bbox=flat_box,
+            click_point=flat_box.center,
+        ),
+        RawSample(
+            sample_id="b_1",
+            session_id="s_blank",
+            timestamp_utc="2026-12-22T06:00:01Z",
+            source_mode="uia_harvester",
+            image_path="images/blank.png",
+            image_width=800,
+            image_height=600,
+            app_name="SearchApp.exe",
+            control_name="HiddenTab",
+            control_type="TabItemControl",
+            bbox=vis_box,
+            click_point=vis_box.center,
+        ),
+    ]
+    (raw_dir / "records.jsonl").write_text("\n".join(s.model_dump_json() for s in samples) + "\n", encoding="utf-8")
+
+    stats = preprocess_dataset(
+        raw_dir=raw_dir,
+        processed_dir=processed_dir,
+        profile_name="compact_960_webp75",
+        min_box_stddev=3.0,
+        min_visible_ratio=0.5,
+    )
+    assert stats["kept"] == 1
+    assert stats["dropped_invisible"] == 2
+    assert stats["dropped_unrendered_images"] == 1
+    assert stats["unique_images"] == 1
+    assert not (processed_dir / "images/blank_compact_960_webp75.webp").exists()

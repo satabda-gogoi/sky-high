@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-from PIL import Image
+from PIL import Image, ImageStat
 
 from sky_high.dataset.prompts import build_prompt
 from sky_high.dataset.schema import (
@@ -111,17 +111,33 @@ def _compute_shift_crop(
     return BoundingBox(left=dx, top=dy, right=dx + crop_w, bottom=dy + crop_h)
 
 
+def _box_grayscale_stddev(gray_img: Image.Image, box: BoundingBox) -> float:
+    """Compute grayscale pixel stddev inside a box to detect blank/unrendered controls."""
+    left = max(0, min(gray_img.width - 1, box.left))
+    top = max(0, min(gray_img.height - 1, box.top))
+    right = max(left + 1, min(gray_img.width, box.right))
+    bottom = max(top + 1, min(gray_img.height, box.bottom))
+    crop = gray_img.crop((left, top, right, bottom))
+    return float(ImageStat.Stat(crop).stddev[0])
+
+
 def preprocess_dataset(
     raw_dir: Path = Path("data/raw"),
     processed_dir: Path = Path("data/processed"),
     profile_name: str = "compact_768_webp65",
     augment_shifts: int = 0,
+    min_box_stddev: float = 0.0,
+    min_visible_ratio: float = 0.0,
 ) -> dict[str, object]:
     """Convert raw UIA/recorder captures into compressed training images and normalized labels."""
     if profile_name not in PROFILES:
         raise ValueError(f"Unknown profile '{profile_name}'. Choose from: {sorted(PROFILES)}")
     if augment_shifts < 0:
         raise ValueError("augment_shifts must be >= 0")
+    if min_box_stddev < 0:
+        raise ValueError("min_box_stddev must be >= 0")
+    if not 0.0 <= min_visible_ratio <= 1.0:
+        raise ValueError("min_visible_ratio must be in [0.0, 1.0]")
     profile = PROFILES[profile_name]
 
     raw_dir = Path(raw_dir)
@@ -135,11 +151,13 @@ def preprocess_dataset(
     out_jsonl = processed_dir / "samples.jsonl"
 
     ext = "webp" if profile.image_format.upper() == "WEBP" else "jpg"
-    shared_image_cache: dict[str, tuple[str, int, int, int, float, float, BoundingBox]] = {}
+    shared_image_cache: dict[str, tuple[str, int, int, int, float, float, BoundingBox, Image.Image]] = {}
 
-    kept: list[ProcessedSample] = []
+    kept_with_src: list[tuple[str, ProcessedSample]] = []
+    img_vis_counts: dict[str, list[int]] = {}
     dropped_too_small = 0
     dropped_out_of_crop = 0
+    dropped_invisible = 0
     missing_images = 0
 
     for line in records_path.read_text(encoding="utf-8").splitlines():
@@ -181,28 +199,39 @@ def preprocess_dataset(
                 dropped_too_small += 1
                 continue
 
+            if min_box_stddev > 0.0:
+                vis_counts = img_vis_counts.setdefault(raw.image_path, [0, 0])
+                vis_counts[1] += 1
+                if _box_grayscale_stddev(cropped.convert("L"), scaled_box) < min_box_stddev:
+                    dropped_invisible += 1
+                    continue
+                vis_counts[0] += 1
+
             px = max(0, min(target_w, px))
             py = max(0, min(target_h, py))
-            kept.append(
-                ProcessedSample(
-                    sample_id=raw.sample_id,
-                    session_id=raw.session_id,
-                    profile_name=profile.name,
-                    image_path=rel_out_img,
-                    image_width=target_w,
-                    image_height=target_h,
-                    file_size_bytes=file_bytes,
-                    prompt=build_prompt(
-                        control_name=raw.control_name,
-                        control_type=raw.control_type,
-                        app_name=raw.app_name,
+            kept_with_src.append(
+                (
+                    raw.image_path,
+                    ProcessedSample(
                         sample_id=raw.sample_id,
+                        session_id=raw.session_id,
+                        profile_name=profile.name,
+                        image_path=rel_out_img,
+                        image_width=target_w,
+                        image_height=target_h,
+                        file_size_bytes=file_bytes,
+                        prompt=build_prompt(
+                            control_name=raw.control_name,
+                            control_type=raw.control_type,
+                            app_name=raw.app_name,
+                            sample_id=raw.sample_id,
+                        ),
+                        target_point=normalize_point(px, py, target_w, target_h),
+                        target_bbox_norm=normalize_bbox(scaled_box, target_w, target_h),
+                        app_name=raw.app_name,
+                        control_type=raw.control_type,
+                        control_name=raw.control_name,
                     ),
-                    target_point=normalize_point(px, py, target_w, target_h),
-                    target_bbox_norm=normalize_bbox(scaled_box, target_w, target_h),
-                    app_name=raw.app_name,
-                    control_type=raw.control_type,
-                    control_name=raw.control_name,
                 )
             )
             continue
@@ -229,6 +258,7 @@ def preprocess_dataset(
                     out_img_path = processed_dir / rel_out_img
                     rgb.save(out_img_path, format=profile.image_format, quality=profile.quality)
                     file_bytes = out_img_path.stat().st_size
+                    gray_img = rgb.convert("L")
                 shared_image_cache[cache_key] = (
                     rel_out_img,
                     target_w,
@@ -237,9 +267,12 @@ def preprocess_dataset(
                     target_w / crop_w,
                     target_h / crop_h,
                     crop_box,
+                    gray_img,
                 )
 
-            rel_out_img, target_w, target_h, file_bytes, scale_x, scale_y, crop_box = shared_image_cache[cache_key]
+            rel_out_img, target_w, target_h, file_bytes, scale_x, scale_y, crop_box, gray_img = shared_image_cache[
+                cache_key
+            ]
 
             # Keep augmented sample only if target box stays fully inside the shifted crop
             if variant is not None and (
@@ -257,31 +290,59 @@ def preprocess_dataset(
                 dropped_too_small += 1
                 continue
 
+            if min_box_stddev > 0.0:
+                is_visible = _box_grayscale_stddev(gray_img, scaled_box) >= min_box_stddev
+                if variant is None:
+                    vis_counts = img_vis_counts.setdefault(raw.image_path, [0, 0])
+                    vis_counts[1] += 1
+                    if is_visible:
+                        vis_counts[0] += 1
+                if not is_visible:
+                    dropped_invisible += 1
+                    continue
+
             px = max(0, min(target_w, round((raw.click_point[0] - crop_box.left) * scale_x)))
             py = max(0, min(target_h, round((raw.click_point[1] - crop_box.top) * scale_y)))
             sample_id = f"{raw.sample_id}{suffix}"
-            kept.append(
-                ProcessedSample(
-                    sample_id=sample_id,
-                    session_id=raw.session_id,
-                    profile_name=profile.name,
-                    image_path=rel_out_img,
-                    image_width=target_w,
-                    image_height=target_h,
-                    file_size_bytes=file_bytes,
-                    prompt=build_prompt(
-                        control_name=raw.control_name,
-                        control_type=raw.control_type,
-                        app_name=raw.app_name,
+            kept_with_src.append(
+                (
+                    raw.image_path,
+                    ProcessedSample(
                         sample_id=sample_id,
+                        session_id=raw.session_id,
+                        profile_name=profile.name,
+                        image_path=rel_out_img,
+                        image_width=target_w,
+                        image_height=target_h,
+                        file_size_bytes=file_bytes,
+                        prompt=build_prompt(
+                            control_name=raw.control_name,
+                            control_type=raw.control_type,
+                            app_name=raw.app_name,
+                            sample_id=sample_id,
+                        ),
+                        target_point=normalize_point(px, py, target_w, target_h),
+                        target_bbox_norm=normalize_bbox(scaled_box, target_w, target_h),
+                        app_name=raw.app_name,
+                        control_type=raw.control_type,
+                        control_name=raw.control_name,
                     ),
-                    target_point=normalize_point(px, py, target_w, target_h),
-                    target_bbox_norm=normalize_bbox(scaled_box, target_w, target_h),
-                    app_name=raw.app_name,
-                    control_type=raw.control_type,
-                    control_name=raw.control_name,
                 )
             )
+
+    unrendered_sources = (
+        {src for src, (vis, tot) in img_vis_counts.items() if tot > 0 and (vis / tot) < min_visible_ratio}
+        if min_visible_ratio > 0.0 and min_box_stddev > 0.0
+        else set()
+    )
+    kept = [sample for src, sample in kept_with_src if src not in unrendered_sources]
+    kept_img_paths = {sample.image_path for sample in kept}
+    for cached in shared_image_cache.values():
+        rel_img = cached[0]
+        if rel_img not in kept_img_paths:
+            orphan = processed_dir / rel_img
+            if orphan.exists():
+                orphan.unlink()
 
     with out_jsonl.open("w", encoding="utf-8") as fh:
         for sample in kept:
@@ -294,6 +355,8 @@ def preprocess_dataset(
         "kept": len(kept),
         "dropped_too_small": dropped_too_small,
         "dropped_out_of_crop": dropped_out_of_crop,
+        "dropped_invisible": dropped_invisible,
+        "dropped_unrendered_images": len(unrendered_sources),
         "missing_images": missing_images,
         "unique_images": len(unique_sizes),
         "avg_image_kb": round(avg_kb, 2),
@@ -317,6 +380,18 @@ def main(argv: Iterable[str] | None = None) -> int:
         default=0,
         help="Number of shifted sub-crop variants per screenshot (0-4) to prevent coordinate memorization.",
     )
+    parser.add_argument(
+        "--min-box-stddev",
+        type=float,
+        default=0.0,
+        help="Minimum grayscale pixel stddev inside a target box (0 disables; 3.0 drops blank controls).",
+    )
+    parser.add_argument(
+        "--min-visible-ratio",
+        type=float,
+        default=0.0,
+        help="Drop entire unrendered frames whose visible-box fraction is below this ratio (0 disables).",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     stats = preprocess_dataset(
@@ -324,6 +399,8 @@ def main(argv: Iterable[str] | None = None) -> int:
         processed_dir=args.processed_dir,
         profile_name=args.profile,
         augment_shifts=args.augment_shifts,
+        min_box_stddev=args.min_box_stddev,
+        min_visible_ratio=args.min_visible_ratio,
     )
     print(stats)
     return 0
