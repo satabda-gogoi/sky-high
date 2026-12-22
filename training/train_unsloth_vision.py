@@ -2,12 +2,13 @@
 
 Usage inside Google Colab (after uploading/unzipping `data/unsloth/`):
     pip install unsloth trl datasets pillow
-    python training/train_unsloth_vision.py --data-dir data/unsloth --max-steps 120
+    python training/train_unsloth_vision.py --data-dir data/unsloth --num-epochs 2
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import json
 import math
 import re
@@ -17,11 +18,14 @@ from typing import Any
 from PIL import Image
 
 _COORD_RE = re.compile(r'"x"\s*:\s*(\d+)\s*,\s*"y"\s*:\s*(\d+)')
+_QWEN_INSTRUCTION_PART = "<|im_start|>user\n"
+_QWEN_RESPONSE_PART = "<|im_start|>assistant\n"
 
 
 def load_unsloth_samples(jsonl_path: Path, base_dir: Path) -> list[dict[str, Any]]:
-    """Load exported Unsloth JSONL records and hydrate PIL Image objects."""
+    """Load exported Unsloth JSONL records and hydrate deduplicated RGB PIL Images."""
     samples: list[dict[str, Any]] = []
+    img_cache: dict[Path, Image.Image] = {}
     for line in jsonl_path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
@@ -32,15 +36,18 @@ def load_unsloth_samples(jsonl_path: Path, base_dir: Path) -> list[dict[str, Any
             new_content = []
             for block in msg["content"]:
                 if block.get("type") == "image":
-                    img_path = base_dir / block["image"]
-                    with Image.open(img_path) as im:
-                        new_content.append({"type": "image", "image": im.convert("RGB")})
+                    img_path = (base_dir / block["image"]).resolve()
+                    if img_path not in img_cache:
+                        with Image.open(img_path) as im:
+                            img_cache[img_path] = im.convert("RGB")
+                    new_content.append({"type": "image", "image": img_cache[img_path]})
                 else:
                     new_content.append(block)
             hydrated_messages.append({"role": msg["role"], "content": new_content})
         samples.append(
             {
                 "id": record.get("id", ""),
+                "app_name": record.get("app_name", "unknown") or "unknown",
                 "target_bbox_norm": record.get("target_bbox_norm"),
                 "messages": hydrated_messages,
             }
@@ -78,14 +85,60 @@ def score_prediction(
     return {"valid_json": True, "in_bbox": in_bbox, "norm_distance": dist}
 
 
+def _aggregate_scores(records: list[dict[str, Any]]) -> dict[str, float]:
+    """Aggregate coordinate evaluation metrics for a slice of scored records."""
+    n = len(records)
+    if n == 0:
+        return {
+            "val_samples": 0.0,
+            "valid_json_pct": 0.0,
+            "in_bbox_accuracy_pct": 0.0,
+            "mean_norm_distance": 0.0,
+        }
+    valid_json = sum(int(bool(r["valid_json"])) for r in records)
+    in_bbox = sum(int(bool(r["in_bbox"])) for r in records)
+    total_dist = sum(float(r["norm_distance"]) for r in records)
+    return {
+        "val_samples": float(n),
+        "valid_json_pct": round(100.0 * valid_json / n, 2),
+        "in_bbox_accuracy_pct": round(100.0 * in_bbox / n, 2),
+        "mean_norm_distance": round(total_dist / n, 2),
+    }
+
+
+def summarize_eval_results(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute overall and per-app coordinate accuracy metrics."""
+    by_app: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rec in records:
+        by_app[str(rec.get("app_name") or "unknown")].append(rec)
+    summary: dict[str, Any] = _aggregate_scores(records)
+    summary["per_app"] = {app: _aggregate_scores(app_recs) for app, app_recs in sorted(by_app.items())}
+    return summary
+
+
+def build_collator_kwargs(train_on_responses_only: bool) -> dict[str, Any]:
+    """Build UnslothVisionDataCollator kwargs for response-only loss masking."""
+    if not train_on_responses_only:
+        return {}
+    return {
+        "train_on_responses_only": True,
+        "instruction_part": _QWEN_INSTRUCTION_PART,
+        "response_part": _QWEN_RESPONSE_PART,
+    }
+
+
 def train(
     data_dir: Path,
     model_name: str,
     output_dir: Path,
     max_steps: int,
+    num_epochs: float,
     learning_rate: float,
     batch_size: int,
     grad_accum: int,
+    lora_r: int,
+    lora_alpha: int,
+    train_on_responses_only: bool,
 ) -> None:
     """Run Unsloth FastVisionModel QLoRA SFT on Sky High coordinate data."""
     from unsloth import FastVisionModel, is_bf16_supported  # type: ignore[import-not-found]
@@ -107,8 +160,8 @@ def train(
         finetune_language_layers=True,
         finetune_attention_modules=True,
         finetune_mlp_modules=True,
-        r=16,
-        lora_alpha=16,
+        r=lora_r,
+        lora_alpha=lora_alpha,
         lora_dropout=0,
         bias="none",
         random_state=42,
@@ -117,20 +170,26 @@ def train(
     )
 
     FastVisionModel.for_training(model)
+    collator = UnslothVisionDataCollator(
+        model,
+        tokenizer,
+        **build_collator_kwargs(train_on_responses_only),
+    )
     trainer = SFTTrainer(
         model=model,
         tokenizer=tokenizer,
-        data_collator=UnslothVisionDataCollator(model, tokenizer),
+        data_collator=collator,
         train_dataset=train_data,
         args=SFTConfig(
             per_device_train_batch_size=batch_size,
             gradient_accumulation_steps=grad_accum,
-            warmup_steps=5,
-            max_steps=max_steps,
+            warmup_steps=10,
+            max_steps=max_steps if max_steps > 0 else -1,
+            num_train_epochs=num_epochs,
             learning_rate=learning_rate,
             fp16=not is_bf16_supported(),
             bf16=is_bf16_supported(),
-            logging_steps=5,
+            logging_steps=10,
             output_dir=str(output_dir),
             optim="adamw_8bit",
             weight_decay=0.01,
@@ -152,8 +211,12 @@ def train(
     print(f"Saved LoRA adapter to {lora_dir}")
 
 
-def evaluate_val(model_path: Path, data_dir: Path) -> dict[str, float]:
-    """Run coordinate accuracy evaluation on data/unsloth/val.jsonl."""
+def evaluate_val(
+    model_path: Path,
+    data_dir: Path,
+    metrics_out: Path | None = None,
+) -> dict[str, Any]:
+    """Run deterministic coordinate accuracy evaluation on data/unsloth/val.jsonl."""
     from unsloth import FastVisionModel  # type: ignore[import-not-found]
 
     val_data = load_unsloth_samples(data_dir / "val.jsonl", data_dir)
@@ -163,9 +226,7 @@ def evaluate_val(model_path: Path, data_dir: Path) -> dict[str, float]:
     model, tokenizer = FastVisionModel.from_pretrained(str(model_path), load_in_4bit=True)
     FastVisionModel.for_inference(model)
 
-    valid_json = 0
-    in_bbox = 0
-    total_dist = 0.0
+    eval_records: list[dict[str, Any]] = []
     for item in val_data:
         gt_coords = parse_predicted_coords(item["messages"][-1]["content"][0]["text"])
         if gt_coords is None:
@@ -174,39 +235,49 @@ def evaluate_val(model_path: Path, data_dir: Path) -> dict[str, float]:
         input_text = tokenizer.apply_chat_template(user_messages, add_generation_prompt=True)
         pil_img = user_messages[-1]["content"][0]["image"]
         inputs = tokenizer(pil_img, input_text, add_special_tokens=False, return_tensors="pt").to("cuda")
-        output_ids = model.generate(**inputs, max_new_tokens=24, use_cache=True)
+        output_ids = model.generate(**inputs, max_new_tokens=24, do_sample=False, use_cache=True)
         pred_text = tokenizer.decode(output_ids[0][inputs["input_ids"].shape[1] :], skip_special_tokens=True)
         pred = parse_predicted_coords(pred_text)
         res = score_prediction(pred, gt_coords, item.get("target_bbox_norm"))
-        valid_json += int(bool(res["valid_json"]))
-        in_bbox += int(bool(res["in_bbox"]))
-        total_dist += float(res["norm_distance"])
+        res["app_name"] = item.get("app_name", "unknown")
+        eval_records.append(res)
 
-    n = len(val_data)
-    metrics = {
-        "val_samples": float(n),
-        "valid_json_pct": round(100.0 * valid_json / n, 2),
-        "in_bbox_accuracy_pct": round(100.0 * in_bbox / n, 2),
-        "mean_norm_distance": round(total_dist / n, 2),
-    }
+    metrics = summarize_eval_results(eval_records)
     print(f"Validation metrics: {metrics}")
+    if metrics_out is not None:
+        metrics_out.parent.mkdir(parents=True, exist_ok=True)
+        metrics_out.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+        print(f"Saved validation metrics to {metrics_out}")
     return metrics
 
 
-def main() -> int:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments for Unsloth Vision training and evaluation."""
     parser = argparse.ArgumentParser(description="Fine-tune tiny VLM for coordinate-only grounding via Unsloth.")
     parser.add_argument("--data-dir", type=Path, default=Path("data/unsloth"))
-    parser.add_argument("--model-name", default="unsloth/Qwen2.5-VL-3B-Instruct-bnb-4bit")
-    parser.add_argument("--output-dir", type=Path, default=Path("outputs/sky_high_lora"))
-    parser.add_argument("--max-steps", type=int, default=120)
+    parser.add_argument("--model-name", default="unsloth/Qwen3-VL-2B-Instruct-bnb-4bit")
+    parser.add_argument("--output-dir", type=Path, default=Path("outputs/sky_high_lora_v2"))
+    parser.add_argument("--max-steps", type=int, default=0, help="If > 0, overrides --num-epochs.")
+    parser.add_argument("--num-epochs", type=float, default=2.0)
     parser.add_argument("--learning-rate", type=float, default=2e-4)
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--grad-accum", type=int, default=4)
+    parser.add_argument("--lora-r", type=int, default=32)
+    parser.add_argument("--lora-alpha", type=int, default=32)
+    parser.add_argument(
+        "--no-train-on-responses-only",
+        action="store_true",
+        help="Disable assistant-only loss masking in UnslothVisionDataCollator.",
+    )
     parser.add_argument("--eval-val", action="store_true", help="Evaluate saved adapter on val.jsonl.")
-    args = parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def main() -> int:
+    args = parse_args()
 
     if args.eval_val:
-        evaluate_val(args.output_dir / "lora_adapter", args.data_dir)
+        evaluate_val(args.output_dir / "lora_adapter", args.data_dir, metrics_out=args.output_dir / "val_metrics.json")
         return 0
 
     train(
@@ -214,9 +285,13 @@ def main() -> int:
         model_name=args.model_name,
         output_dir=args.output_dir,
         max_steps=args.max_steps,
+        num_epochs=args.num_epochs,
         learning_rate=args.learning_rate,
         batch_size=args.batch_size,
         grad_accum=args.grad_accum,
+        lora_r=args.lora_r,
+        lora_alpha=args.lora_alpha,
+        train_on_responses_only=not args.no_train_on_responses_only,
     )
     return 0
 
