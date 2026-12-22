@@ -27,6 +27,12 @@ llm = [
 hf = [
     "datasets>=2.19.0",
 ]
+live = [
+    "dxcam>=0.0.5",
+    "opencv-python-headless>=4.9.0",
+    "httpx>=0.27.0",
+    "websockets>=13.0",
+]
 
 [project.scripts]
 sky-high-harvest = "sky_high.dataset.uia_harvester:main"
@@ -37,6 +43,7 @@ sky-high-collect-batch2-5 = "sky_high.dataset.collect_batch2_5:main"
 sky-high-preprocess = "sky_high.dataset.preprocessor:main"
 sky-high-export = "sky_high.dataset.export_unsloth:main"
 sky-high-verify = "sky_high.dataset.verify_dataset:main"
+sky-high-ground = "sky_high.live_client:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
