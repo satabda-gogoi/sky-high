@@ -271,3 +271,100 @@ def test_visibility_gate_drops_blank_boxes_and_unrendered_frames(tmp_path: Path)
     assert stats["dropped_unrendered_images"] == 1
     assert stats["unique_images"] == 1
     assert not (processed_dir / "images/blank_compact_960_webp75.webp").exists()
+
+
+def test_dedup_ambiguous_max_per_app_and_sandbox_fixtures(tmp_path: Path) -> None:
+    from sky_high.dataset.prompts import friendly_app_name
+    from sky_high.dataset.v6_sandbox_pages import ensure_v6_sandbox
+
+    assert friendly_app_name("msedge.exe") == "Microsoft Edge"
+    assert friendly_app_name("SystemSettings.exe") == "Windows Settings"
+    assert friendly_app_name("ApplicationFrameHost.exe", "Settings") == "Windows Settings"
+    assert friendly_app_name("ApplicationFrameHost.exe", "Calculator") == "Calculator"
+    assert friendly_app_name("explorer.exe", "Control Panel") == "Control Panel"
+
+    html_pages, ws_dir = ensure_v6_sandbox(tmp_path / "sandbox")
+    assert len(html_pages) == 5
+    assert all(p.exists() and "SkyHigh" in p.read_text(encoding="utf-8") for p in html_pages)
+    assert (ws_dir / "app.py").exists()
+
+    raw_dir = tmp_path / "raw"
+    processed_dir = tmp_path / "processed"
+    export_dir = tmp_path / "unsloth"
+    (raw_dir / "images").mkdir(parents=True, exist_ok=True)
+
+    rows: list[RawSample] = []
+    # Two sessions for explorer.exe (contains an ambiguous duplicate 'Close' on frame 0 + unique item)
+    for idx, (app, name) in enumerate(
+        [
+            ("explorer.exe", "UniqueFolder"),
+            ("explorer.exe", "Close"),
+            ("explorer.exe", "Close"),
+            ("msedge.exe", "Refresh Data"),
+            ("msedge.exe", "New Deployment"),
+            ("CalculatorApp.exe", "Equals"),
+        ]
+    ):
+        sess = f"s_{idx if idx != 2 else 1}"
+        img_rel = f"images/{sess}.png"
+        if not (raw_dir / img_rel).exists():
+            Image.new("RGB", (800, 600), color=(45, 55, 65)).save(raw_dir / img_rel)
+        box = BoundingBox(left=30 + (idx * 60), top=40, right=85 + (idx * 60), bottom=90)
+        rows.append(
+            RawSample(
+                sample_id=f"id_{idx}",
+                session_id=sess,
+                timestamp_utc="2026-12-23T12:00:00Z",
+                source_mode="uia_harvester",
+                image_path=img_rel,
+                image_width=800,
+                image_height=600,
+                app_name=app,
+                control_name=name,
+                control_type="ButtonControl",
+                bbox=box,
+                click_point=box.center,
+            )
+        )
+    # Second explorer & edge session so train/val split keeps both
+    for idx, app in enumerate(["explorer.exe", "msedge.exe"], start=10):
+        sess = f"s_{idx}"
+        img_rel = f"images/{sess}.png"
+        Image.new("RGB", (800, 600), color=(65, 75, 85)).save(raw_dir / img_rel)
+        box = BoundingBox(left=120, top=140, right=220, bottom=190)
+        rows.append(
+            RawSample(
+                sample_id=f"id_{idx}",
+                session_id=sess,
+                timestamp_utc="2026-12-23T12:00:00Z",
+                source_mode="uia_harvester",
+                image_path=img_rel,
+                image_width=800,
+                image_height=600,
+                app_name=app,
+                control_name=f"Btn_{idx}",
+                control_type="ButtonControl",
+                bbox=box,
+                click_point=box.center,
+            )
+        )
+
+    (raw_dir / "records.jsonl").write_text("\n".join(r.model_dump_json() for r in rows) + "\n", encoding="utf-8")
+    stats = preprocess_dataset(
+        raw_dir=raw_dir,
+        processed_dir=processed_dir,
+        profile_name="compact_960_webp75",
+        drop_ambiguous=True,
+    )
+    assert stats["dropped_ambiguous"] == 2
+    assert stats["kept"] == 6
+
+    exp = export_unsloth_dataset(
+        processed_dir=processed_dir,
+        export_dir=export_dir,
+        val_ratio=0.25,
+        seed=42,
+        max_per_app=1,
+    )
+    assert exp["train_samples"] <= 3
+    assert exp["val_samples"] >= 1

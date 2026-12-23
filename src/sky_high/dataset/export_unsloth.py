@@ -64,12 +64,33 @@ def _cap_repeated_labels(
     return kept
 
 
+def _cap_per_app(
+    samples: list[ProcessedSample],
+    max_per_app: int,
+    rng: random.Random,
+) -> list[ProcessedSample]:
+    """Balance dominant apps by capping samples per normalized app_name."""
+    if max_per_app <= 0:
+        return samples
+    shuffled = list(samples)
+    rng.shuffle(shuffled)
+    counts: dict[str, int] = defaultdict(int)
+    kept: list[ProcessedSample] = []
+    for sample in shuffled:
+        key = (sample.app_name or "unknown").strip().lower()
+        if counts[key] < max_per_app:
+            counts[key] += 1
+            kept.append(sample)
+    return kept
+
+
 def export_unsloth_dataset(
     processed_dir: Path = Path("data/processed"),
     export_dir: Path = Path("data/unsloth"),
     val_ratio: float = 0.15,
     seed: int = 42,
     max_per_label: int = 0,
+    max_per_app: int = 0,
 ) -> dict[str, int | str]:
     """Split by session_id to avoid screenshot leakage and export Unsloth JSONL + images."""
     processed_dir = Path(processed_dir)
@@ -123,9 +144,13 @@ def export_unsloth_dataset(
         val_samples = [s for sid in session_ids if sid in val_sessions for s in by_session[sid]]
 
     train_samples = _cap_repeated_labels(train_samples, max_per_label=max_per_label, rng=rng)
+    train_samples = _cap_per_app(train_samples, max_per_app=max_per_app, rng=rng)
     if max_per_label > 0:
         val_cap = max(1, round(max_per_label * val_ratio / max(0.05, 1.0 - val_ratio)))
         val_samples = _cap_repeated_labels(val_samples, max_per_label=val_cap, rng=rng)
+    if max_per_app > 0:
+        val_app_cap = max(1, round(max_per_app * val_ratio / max(0.05, 1.0 - val_ratio)))
+        val_samples = _cap_per_app(val_samples, max_per_app=val_app_cap, rng=rng)
 
     export_images_dir = export_dir / "images"
     export_images_dir.mkdir(parents=True, exist_ok=True)
@@ -168,6 +193,12 @@ def main(argv: Iterable[str] | None = None) -> int:
         default=0,
         help="Optional cap per (app, control_type, control_name) in train split (0 = unlimited).",
     )
+    parser.add_argument(
+        "--max-per-app",
+        type=int,
+        default=0,
+        help="Optional cap per app_name in train split so large apps do not dominate (0 = unlimited).",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     summary = export_unsloth_dataset(
@@ -176,6 +207,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         val_ratio=args.val_ratio,
         seed=args.seed,
         max_per_label=args.max_per_label,
+        max_per_app=args.max_per_app,
     )
     print(summary)
     return 0

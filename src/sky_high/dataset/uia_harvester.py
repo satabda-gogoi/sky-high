@@ -57,6 +57,13 @@ def restore_all_windows() -> None:
     shell.UndoMinimizeAll()
 
 
+def _clean_uia_text(text: str) -> str:
+    """Strip invisible Unicode format marks (e.g. U+2060 word joiner) and normalize spacing."""
+    for ch in ("\u200b", "\u200c", "\u200d", "\u200e", "\u200f", "\u2060", "\ufeff"):
+        text = text.replace(ch, "")
+    return " ".join(text.split())
+
+
 def extract_uia_controls(
     root_control: object,
     capture_bbox: BoundingBox,
@@ -80,8 +87,8 @@ def extract_uia_controls(
             control_type = getattr(ctrl, "ControlTypeName", "") or ""
             raw_name = getattr(ctrl, "Name", "") or ""
             raw_auto_id = getattr(ctrl, "AutomationId", "") or ""
-            name = " ".join(raw_name.split())
-            automation_id = " ".join(raw_auto_id.split())
+            name = _clean_uia_text(raw_name)
+            automation_id = _clean_uia_text(raw_auto_id)
             is_enabled = bool(getattr(ctrl, "IsEnabled", True))
             is_offscreen = bool(getattr(ctrl, "IsOffscreen", False))
             rect = getattr(ctrl, "BoundingRectangle", None)
@@ -219,6 +226,7 @@ def harvest_window(
     max_elements: int = 80,
     minimize_others: bool = False,
     settle_sec: float = 0.6,
+    include_taskbar: bool = False,
 ) -> list[RawSample]:
     """Capture one screenshot and extract labeled UIA controls into RawSample JSONL."""
     if sys.platform != "win32":
@@ -241,6 +249,10 @@ def harvest_window(
 
         with auto.UIAutomationInitializerInThread():
             ctrls, app_name, window_title, window_bbox, dpi_scale = _resolve_target_controls(auto, target)
+            if include_taskbar and full_screen and target not in ("desktop", "taskbar"):
+                tray = auto.Control(ClassName="Shell_TrayWnd")
+                if tray.Exists(0.2, 0.05):
+                    ctrls = [*ctrls, tray]
             capture_region = None if (full_screen or window_bbox is None) else window_bbox
             cap = capture_screen(region=capture_region)
             cap_bbox = BoundingBox(

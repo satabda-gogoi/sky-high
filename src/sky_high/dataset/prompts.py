@@ -12,17 +12,24 @@ SYSTEM_INSTRUCTION = (
 )
 
 _TYPE_VERBS: dict[str, tuple[str, ...]] = {
-    "ButtonControl": ("Click the '{name}' button", "Press '{name}'", "Activate the '{name}' button"),
+    "ButtonControl": (
+        "Click the '{name}' button",
+        "Press '{name}'",
+        "Activate the '{name}' button",
+        "Click on '{name}'",
+    ),
     "MenuItemControl": ("Click the '{name}' menu item", "Open '{name}' in the menu", "Select '{name}'"),
     "EditControl": ("Focus the '{name}' input field", "Click inside '{name}'", "Select the '{name}' text box"),
     "ListItemControl": ("Select '{name}' from the list", "Click '{name}'", "Open '{name}'"),
     "TabItemControl": ("Switch to the '{name}' tab", "Click the '{name}' tab"),
-    "TreeItemControl": ("Select '{name}' in the navigation tree", "Click '{name}'"),
-    "CheckBoxControl": ("Toggle the '{name}' checkbox", "Click '{name}'"),
-    "RadioButtonControl": ("Select the '{name}' option", "Click '{name}'"),
-    "ComboBoxControl": ("Open the '{name}' dropdown", "Click '{name}'"),
-    "HyperlinkControl": ("Click the '{name}' link", "Open '{name}'"),
+    "TreeItemControl": ("Select '{name}' in the navigation tree", "Open '{name}' in the tree"),
+    "CheckBoxControl": ("Toggle the '{name}' checkbox", "Check '{name}'", "Click '{name}'"),
+    "RadioButtonControl": ("Select the '{name}' option", "Choose '{name}'"),
+    "ComboBoxControl": ("Open the '{name}' dropdown", "Select '{name}' dropdown"),
+    "HyperlinkControl": ("Click the '{name}' link", "Open '{name}' link", "Click on '{name}'"),
     "SplitButtonControl": ("Click the '{name}' split button", "Select '{name}'"),
+    "DataItemControl": ("Select '{name}' in the table", "Click '{name}'"),
+    "SliderControl": ("Click the '{name}' slider", "Adjust '{name}'"),
 }
 
 _FRIENDLY_APP_NAMES: dict[str, str] = {
@@ -31,12 +38,38 @@ _FRIENDLY_APP_NAMES: dict[str, str] = {
     "searchhost.exe": "Windows Search",
     "searchapp.exe": "Windows Search",
     "startmenuexperiencehost.exe": "Start Menu",
+    "msedge.exe": "Microsoft Edge",
+    "chrome.exe": "Google Chrome",
+    "opera.exe": "Opera GX",
+    "code.exe": "VS Code",
+    "applicationframehost.exe": "Calculator",
+    "calculatorapp.exe": "Calculator",
+    "calculator.exe": "Calculator",
+    "systemsettings.exe": "Windows Settings",
+    "taskmgr.exe": "Task Manager",
+    "control.exe": "Control Panel",
+    "powershell.exe": "Windows PowerShell",
+    "windowsterminal.exe": "Windows Terminal",
+    "cmd.exe": "Command Prompt",
 }
 
 
-def friendly_app_name(app_name: str) -> str:
-    """Map Windows executable names to clean display names."""
+def friendly_app_name(app_name: str, window_title: str = "") -> str:
+    """Map Windows executable names and window titles to clean display names."""
     key = app_name.strip().lower()
+    title_l = window_title.strip().lower()
+    if key == "applicationframehost.exe":
+        if "settings" in title_l:
+            return "Windows Settings"
+        if "calculator" in title_l:
+            return "Calculator"
+        return ""
+    if key == "explorer.exe":
+        if any(tok in title_l for tok in ("control panel", "programs and features", "ease of access")):
+            return "Control Panel"
+        if title_l.startswith("desktop"):
+            return "Windows Desktop"
+        return "File Explorer"
     if key in _FRIENDLY_APP_NAMES:
         return _FRIENDLY_APP_NAMES[key]
     return app_name.removesuffix(".exe").strip()
@@ -47,6 +80,7 @@ def build_prompt(
     control_type: str = "",
     app_name: str = "",
     sample_id: str = "",
+    window_title: str = "",
 ) -> str:
     """Build a deterministic, varied grounding prompt with strict coordinate-only instruction."""
     clean_name = " ".join(control_name.split())
@@ -57,7 +91,7 @@ def build_prompt(
     digest = int(hashlib.sha256(f"{sample_id}:{clean_name}".encode("utf-8")).hexdigest(), 16)
     action = templates[digest % len(templates)].format(name=clean_name)
 
-    app_label = friendly_app_name(app_name)
+    app_label = friendly_app_name(app_name, window_title=window_title)
     if app_label and digest % 2 == 0:
         action = f"{action} in {app_label}"
 

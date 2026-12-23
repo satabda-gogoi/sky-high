@@ -155,3 +155,22 @@ def test_extract_uia_controls_uses_bfs_so_shallow_buttons_precede_deep_lists() -
     names = [c["control_name"] for c in controls]
     assert "Save" in names
     assert "Cancel" in names
+
+
+def test_extract_uia_controls_strips_invisible_unicode_joiners() -> None:
+    root = _MockControl(
+        ControlTypeName="WindowControl",
+        Name="Search",
+        BoundingRectangle=_Rect(0, 0, 800, 600),
+        children=[
+            _MockControl(
+                ControlTypeName="ListItemControl",
+                Name="settings\u2060 windows\u200b",
+                BoundingRectangle=_Rect(20, 40, 220, 80),
+            ),
+        ],
+    )
+    cap_box = BoundingBox(left=0, top=0, right=800, bottom=600)
+    controls = extract_uia_controls(root, capture_bbox=cap_box, max_depth=4)
+    assert len(controls) == 1
+    assert controls[0]["control_name"] == "settings windows"

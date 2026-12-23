@@ -128,6 +128,7 @@ def preprocess_dataset(
     augment_shifts: int = 0,
     min_box_stddev: float = 0.0,
     min_visible_ratio: float = 0.0,
+    drop_ambiguous: bool = False,
 ) -> dict[str, object]:
     """Convert raw UIA/recorder captures into compressed training images and normalized labels."""
     if profile_name not in PROFILES:
@@ -225,6 +226,7 @@ def preprocess_dataset(
                             control_type=raw.control_type,
                             app_name=raw.app_name,
                             sample_id=raw.sample_id,
+                            window_title=raw.window_title,
                         ),
                         target_point=normalize_point(px, py, target_w, target_h),
                         target_bbox_norm=normalize_bbox(scaled_box, target_w, target_h),
@@ -320,6 +322,7 @@ def preprocess_dataset(
                             control_type=raw.control_type,
                             app_name=raw.app_name,
                             sample_id=sample_id,
+                            window_title=raw.window_title,
                         ),
                         target_point=normalize_point(px, py, target_w, target_h),
                         target_bbox_norm=normalize_bbox(scaled_box, target_w, target_h),
@@ -336,6 +339,22 @@ def preprocess_dataset(
         else set()
     )
     kept = [sample for src, sample in kept_with_src if src not in unrendered_sources]
+
+    dropped_ambiguous = 0
+    if drop_ambiguous and kept:
+        name_counts: dict[tuple[str, str], int] = {}
+        for sample in kept:
+            key = (sample.image_path, sample.control_name.strip().lower())
+            name_counts[key] = name_counts.get(key, 0) + 1
+        filtered: list[ProcessedSample] = []
+        for sample in kept:
+            key = (sample.image_path, sample.control_name.strip().lower())
+            if name_counts.get(key, 0) > 1:
+                dropped_ambiguous += 1
+            else:
+                filtered.append(sample)
+        kept = filtered
+
     kept_img_paths = {sample.image_path for sample in kept}
     for cached in shared_image_cache.values():
         rel_img = cached[0]
@@ -356,6 +375,7 @@ def preprocess_dataset(
         "dropped_too_small": dropped_too_small,
         "dropped_out_of_crop": dropped_out_of_crop,
         "dropped_invisible": dropped_invisible,
+        "dropped_ambiguous": dropped_ambiguous,
         "dropped_unrendered_images": len(unrendered_sources),
         "missing_images": missing_images,
         "unique_images": len(unique_sizes),
@@ -392,6 +412,11 @@ def main(argv: Iterable[str] | None = None) -> int:
         default=0.0,
         help="Drop entire unrendered frames whose visible-box fraction is below this ratio (0 disables).",
     )
+    parser.add_argument(
+        "--dedup-ambiguous",
+        action="store_true",
+        help="Drop controls whose normalized name appears more than once in the same processed screenshot.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     stats = preprocess_dataset(
@@ -401,6 +426,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         augment_shifts=args.augment_shifts,
         min_box_stddev=args.min_box_stddev,
         min_visible_ratio=args.min_visible_ratio,
+        drop_ambiguous=args.dedup_ambiguous,
     )
     print(stats)
     return 0
