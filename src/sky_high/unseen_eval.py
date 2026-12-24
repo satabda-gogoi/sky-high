@@ -18,9 +18,9 @@ import tempfile
 import time
 from typing import Any, Callable, Iterable, Literal
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageStat
 
-from sky_high.capture import FastScreenCapturer, enable_dpi_awareness, get_foreground_window_info
+from sky_high.capture import FastScreenCapturer, capture_screen, enable_dpi_awareness, get_foreground_window_info
 from sky_high.dataset.collect_batch1 import (
     _VK_ESCAPE,
     _VK_RETURN,
@@ -39,6 +39,8 @@ from sky_high.dataset.collect_batch3_v6 import (
     _wait_for_new_matching_window,
     _wait_for_uia_ready,
 )
+from sky_high.dataset.schema import BoundingBox
+from sky_high.dataset.uia_harvester import minimize_all_windows, restore_all_windows
 from sky_high.dataset.v6_sandbox_pages import ensure_v6_sandbox
 from sky_high.live_client import (
     LiveGrounderClient,
@@ -128,6 +130,7 @@ class StepSpec:
     prompt: str
     scope: Literal["foreground", "screen"] = "foreground"
     wait_before_sec: float = 0.6
+    post_click_wait_sec: float = 0.35
     type_after: str = ""
     press_enter_after: bool = False
     expected_keywords: tuple[str, ...] = ()
@@ -206,8 +209,13 @@ def inspect_point_uia(screen_x: int, screen_y: int) -> dict[str, Any] | None:
         return None
 
 
+_OVERLAY_WNDPROC: Any = None
+_OVERLAY_CLASS_REGISTERED = False
+
+
 def show_target_overlay(screen_x: int, screen_y: int, prompt: str = "", duration_ms: int = 650) -> None:
     """Display a brief translucent non-activating target crosshair directly on Windows screen."""
+    global _OVERLAY_WNDPROC, _OVERLAY_CLASS_REGISTERED
     if sys.platform != "win32" or duration_ms <= 0:
         return
     try:
@@ -218,6 +226,47 @@ def show_target_overlay(screen_x: int, screen_y: int, prompt: str = "", duration
         user32 = ctypes.windll.user32
         gdi32 = ctypes.windll.gdi32
         kernel32 = ctypes.windll.kernel32
+
+        user32.DefWindowProcW.argtypes = [
+            ctypes.wintypes.HWND,
+            ctypes.wintypes.UINT,
+            ctypes.wintypes.WPARAM,
+            ctypes.wintypes.LPARAM,
+        ]
+        user32.DefWindowProcW.restype = ctypes.c_ssize_t
+        user32.CreateWindowExW.restype = ctypes.wintypes.HWND
+        user32.GetDC.argtypes = [ctypes.wintypes.HWND]
+        user32.GetDC.restype = ctypes.wintypes.HDC
+        user32.ReleaseDC.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.HDC]
+        user32.DestroyWindow.argtypes = [ctypes.wintypes.HWND]
+        user32.SetLayeredWindowAttributes.argtypes = [
+            ctypes.wintypes.HWND,
+            ctypes.wintypes.COLORREF,
+            ctypes.wintypes.BYTE,
+            ctypes.wintypes.DWORD,
+        ]
+        user32.ShowWindow.argtypes = [ctypes.wintypes.HWND, ctypes.c_int]
+        user32.UpdateWindow.argtypes = [ctypes.wintypes.HWND]
+        user32.DrawTextW.argtypes = [
+            ctypes.wintypes.HDC,
+            ctypes.wintypes.LPCWSTR,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.wintypes.RECT),
+            ctypes.wintypes.UINT,
+        ]
+        gdi32.CreateSolidBrush.restype = ctypes.wintypes.HBRUSH
+        gdi32.CreatePen.restype = ctypes.wintypes.HGDIOBJ
+        gdi32.GetStockObject.restype = ctypes.wintypes.HGDIOBJ
+        gdi32.SelectObject.argtypes = [ctypes.wintypes.HDC, ctypes.wintypes.HGDIOBJ]
+        gdi32.SelectObject.restype = ctypes.wintypes.HGDIOBJ
+        gdi32.DeleteObject.argtypes = [ctypes.wintypes.HGDIOBJ]
+        gdi32.Rectangle.argtypes = [ctypes.wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        gdi32.Ellipse.argtypes = [ctypes.wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        gdi32.MoveToEx.argtypes = [ctypes.wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        gdi32.LineTo.argtypes = [ctypes.wintypes.HDC, ctypes.c_int, ctypes.c_int]
+        gdi32.SetBkMode.argtypes = [ctypes.wintypes.HDC, ctypes.c_int]
+        gdi32.SetTextColor.argtypes = [ctypes.wintypes.HDC, ctypes.wintypes.COLORREF]
+        kernel32.GetModuleHandleW.restype = ctypes.wintypes.HMODULE
 
         class _WNDCLASSEXW(ctypes.Structure):
             _fields_ = [
@@ -240,29 +289,33 @@ def show_target_overlay(screen_x: int, screen_y: int, prompt: str = "", duration
         color_key = 0x00030201  # RGB(1, 2, 3) transparent color key
         bg_brush = gdi32.CreateSolidBrush(color_key)
 
-        wnd_proc_type = ctypes.WINFUNCTYPE(
-            ctypes.c_ssize_t,
-            ctypes.wintypes.HWND,
-            ctypes.wintypes.UINT,
-            ctypes.wintypes.WPARAM,
-            ctypes.wintypes.LPARAM,
-        )
-        wnd_proc = wnd_proc_type(lambda h, m, w, l: user32.DefWindowProcW(h, m, w, l))
-        wc = _WNDCLASSEXW(
-            cbSize=ctypes.sizeof(_WNDCLASSEXW),
-            style=0,
-            lpfnWndProc=ctypes.cast(wnd_proc, ctypes.c_void_p),
-            cbClsExtra=0,
-            cbWndExtra=0,
-            hInstance=hinst,
-            hIcon=0,
-            hCursor=0,
-            hbrBackground=bg_brush,
-            lpszMenuName=None,
-            lpszClassName=class_name,
-            hIconSm=0,
-        )
-        user32.RegisterClassExW(ctypes.byref(wc))
+        if _OVERLAY_WNDPROC is None:
+            wnd_proc_type = ctypes.WINFUNCTYPE(
+                ctypes.c_ssize_t,
+                ctypes.wintypes.HWND,
+                ctypes.wintypes.UINT,
+                ctypes.wintypes.WPARAM,
+                ctypes.wintypes.LPARAM,
+            )
+            _OVERLAY_WNDPROC = wnd_proc_type(lambda h, m, w, l: user32.DefWindowProcW(h, m, w, l))
+
+        if not _OVERLAY_CLASS_REGISTERED:
+            wc = _WNDCLASSEXW(
+                cbSize=ctypes.sizeof(_WNDCLASSEXW),
+                style=0,
+                lpfnWndProc=ctypes.cast(_OVERLAY_WNDPROC, ctypes.c_void_p),
+                cbClsExtra=0,
+                cbWndExtra=0,
+                hInstance=hinst,
+                hIcon=0,
+                hCursor=0,
+                hbrBackground=bg_brush,
+                lpszMenuName=None,
+                lpszClassName=class_name,
+                hIconSm=0,
+            )
+            user32.RegisterClassExW(ctypes.byref(wc))
+            _OVERLAY_CLASS_REGISTERED = True
 
         box_w, box_h = 340, 110
         cx, cy = 44, 55
@@ -496,6 +549,7 @@ def _setup_charmap() -> dict[str, Any]:
         hwnd = _wait_for_new_matching_window(existing_hwnds=set(), title_needles=("character map",), timeout_sec=8.0)
     if hwnd:
         _prepare_window(hwnd, 120, 60, 740, 560)
+        _force_foreground(hwnd)
     return {"proc": proc, "hwnd": hwnd}
 
 
@@ -505,14 +559,67 @@ def _setup_snipping() -> dict[str, Any]:
     hwnd = _wait_for_new_matching_window(existing_hwnds=existing, title_needles=("snipping tool",), timeout_sec=10.0)
     if hwnd:
         _prepare_window(hwnd, 180, 120, 560, 220)
+        _force_foreground(hwnd)
     return {"proc": proc, "hwnd": hwnd}
 
 
+def _wait_for_painted_window(hwnd: int, timeout_sec: float = 20.0, min_stddev: float = 12.0) -> bool:
+    """Wait until a slow Chromium/Electron window finishes painting non-blank client content."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    import ctypes
+    import ctypes.wintypes
+
+    deadline = time.monotonic() + timeout_sec
+    rect = ctypes.wintypes.RECT()
+    while time.monotonic() < deadline:
+        try:
+            ctypes.windll.user32.SetForegroundWindow(ctypes.wintypes.HWND(hwnd))
+            if ctypes.windll.user32.GetWindowRect(ctypes.wintypes.HWND(hwnd), ctypes.byref(rect)):
+                w = rect.right - rect.left
+                h = rect.bottom - rect.top
+                if w >= 200 and h >= 150:
+                    box = BoundingBox(
+                        left=rect.left + int(w * 0.10),
+                        top=rect.top + int(h * 0.18),
+                        right=rect.left + int(w * 0.90),
+                        bottom=rect.top + int(h * 0.90),
+                    )
+                    cap = capture_screen(region=box)
+                    stat = ImageStat.Stat(cap.image.convert("L"))
+                    if float(stat.stddev[0]) >= min_stddev:
+                        time.sleep(0.35)
+                        return True
+        except Exception:
+            pass
+        time.sleep(0.45)
+    return False
+
+
+def _force_foreground(hwnd: int) -> None:
+    """Bring hwnd visibly to foreground on Windows even when invoked from another console."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    import ctypes
+    import ctypes.wintypes
+
+    user32 = ctypes.windll.user32
+    hwnd_t = ctypes.wintypes.HWND(hwnd)
+    user32.ShowWindow(hwnd_t, 9)  # SW_RESTORE
+    user32.SetWindowPos(hwnd_t, ctypes.wintypes.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002)  # TOPMOST
+    user32.SetWindowPos(hwnd_t, ctypes.wintypes.HWND(-2), 0, 0, 0, 0, 0x0001 | 0x0002)  # NOTOPMOST
+    user32.BringWindowToTop(hwnd_t)
+    user32.SetForegroundWindow(hwnd_t)
+
+
 def _setup_unseen_web() -> dict[str, Any]:
+    minimize_all_windows()
+    time.sleep(0.5)
     page = ensure_unseen_web_page()
     browsers = _discover_browsers()
     exe = next((p for name, p in browsers if name in ("Edge", "Chrome")), None)
     if exe is None:
+        restore_all_windows()
         raise RuntimeError("No supported Chromium browser (Edge/Chrome) found for unseen-web scenario.")
     tmp_dir = tempfile.TemporaryDirectory(prefix="skyhigh_unseen_web_", ignore_cleanup_errors=True)
     existing = {h for h, *_ in _list_visible_windows()}
@@ -522,6 +629,8 @@ def _setup_unseen_web() -> dict[str, Any]:
             f"--user-data-dir={tmp_dir.name}",
             "--no-first-run",
             "--no-default-browser-check",
+            "--disable-gpu",
+            "--disable-sync",
             "--force-renderer-accessibility",
             "--new-window",
             page.as_uri(),
@@ -529,17 +638,22 @@ def _setup_unseen_web() -> dict[str, Any]:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    hwnd = _wait_for_new_matching_window(existing_hwnds=existing, title_needles=("checkout studio",), timeout_sec=25.0)
+    hwnd = _wait_for_new_matching_window(existing_hwnds=existing, title_needles=("checkout studio",), timeout_sec=30.0)
     if hwnd:
         _prepare_window(hwnd, 90, 35, 980, 650)
-        _wait_for_uia_ready(hwnd, min_controls=10, max_depth=14, timeout_sec=15.0)
-    return {"proc": proc, "hwnd": hwnd, "tmp_dir": tmp_dir}
+        _force_foreground(hwnd)
+        _wait_for_uia_ready(hwnd, min_controls=12, max_depth=14, timeout_sec=15.0)
+        _wait_for_painted_window(hwnd, timeout_sec=18.0, min_stddev=10.0)
+        _force_foreground(hwnd)
+    return {"proc": proc, "hwnd": hwnd, "tmp_dir": tmp_dir, "minimized": True}
 
 
 def _setup_vscode() -> dict[str, Any]:
     code_cmd = shutil.which("code.cmd") or shutil.which("code")
     if not code_cmd:
         raise RuntimeError("VS Code executable (code.cmd) not found on PATH.")
+    minimize_all_windows()
+    time.sleep(0.5)
     _, ws_dir = ensure_v6_sandbox()
     code_exe = Path(code_cmd).resolve().parent.parent / "Code.exe"
     launch_bin = str(code_exe) if code_exe.exists() else code_cmd
@@ -562,17 +676,19 @@ def _setup_vscode() -> dict[str, Any]:
         stderr=subprocess.DEVNULL,
         creationflags=_CREATE_NO_WINDOW,
     )
-    hwnd = _wait_for_new_matching_window(
-        existing_hwnds=existing, title_needles=("visual studio code", "workspace"), timeout_sec=45.0
-    )
+    hwnd = _wait_for_new_matching_window(existing_hwnds=existing, title_needles=("workspace",), timeout_sec=45.0)
     if hwnd:
         _prepare_window(hwnd, 60, 30, 1140, 670)
-        time.sleep(3.5)
-    return {"proc": proc, "hwnd": hwnd, "udir": udir, "edir": edir}
+        _force_foreground(hwnd)
+        _wait_for_painted_window(hwnd, timeout_sec=25.0, min_stddev=10.0)
+        _force_foreground(hwnd)
+    return {"proc": proc, "hwnd": hwnd, "udir": udir, "edir": edir, "minimized": True}
 
 
 def _setup_search_open() -> dict[str, Any]:
-    return {}
+    minimize_all_windows()
+    time.sleep(0.8)
+    return {"minimized": True}
 
 
 def _teardown_generic(state: dict[str, Any]) -> None:
@@ -584,13 +700,14 @@ def _teardown_generic(state: dict[str, Any]) -> None:
                 state[k].cleanup()
             except Exception:
                 pass
-    if not state:
-        # Close opened Start/Search/Charmap if launched interactively during search-open
+    if state.get("minimized"):
         _press_key(_VK_ESCAPE)
         for title in ("character map",):
             for hwnd, *_rest in _list_visible_windows():
                 if title in str(_rest[2]).lower():
                     _close_hwnd(hwnd)
+        restore_all_windows()
+        time.sleep(0.4)
 
 
 def build_unseen_scenarios() -> dict[str, ScenarioSpec]:
@@ -598,28 +715,29 @@ def build_unseen_scenarios() -> dict[str, ScenarioSpec]:
     return {
         "search-open": ScenarioSpec(
             name="search-open",
-            title="Start -> Search -> Open & Use Unseen App (Character Map)",
-            description="Opens Start visually on full screen, types Character Map, clicks result, and uses it.",
+            title="Taskbar Search -> Open & Use Unseen App (Character Map)",
+            description="Clicks Windows Search on taskbar, types Character Map, clicks result, and toggles Advanced view.",
             setup=_setup_search_open,
             teardown=_teardown_generic,
             steps=[
                 StepSpec(
-                    prompt="Click the 'Start' button",
+                    prompt="Click inside 'Type here to search'",
                     scope="screen",
                     wait_before_sec=0.5,
+                    post_click_wait_sec=2.0,
                     type_after="Character Map",
-                    expected_keywords=("start",),
+                    expected_keywords=("search", "type here to search"),
                 ),
                 StepSpec(
                     prompt="Open 'Character Map' in Windows Search",
                     scope="screen",
-                    wait_before_sec=1.8,
+                    wait_before_sec=2.8,
                     expected_keywords=("character map",),
                 ),
                 StepSpec(
                     prompt="Toggle the 'Advanced view' checkbox",
                     scope="foreground",
-                    wait_before_sec=1.5,
+                    wait_before_sec=2.8,
                     expected_keywords=("advanced view",),
                 ),
             ],
@@ -813,7 +931,7 @@ def execute_step(
         send_win32_click(sx, sy)
         did_click = True
         if step.type_after:
-            time.sleep(0.35)
+            time.sleep(max(0.1, float(step.post_click_wait_sec)))
             _type_text(step.type_after, char_delay=0.02)
             if step.press_enter_after:
                 _press_key(_VK_RETURN)
