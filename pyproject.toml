@@ -44,6 +44,7 @@ sky-high-preprocess = "sky_high.dataset.preprocessor:main"
 sky-high-export = "sky_high.dataset.export_unsloth:main"
 sky-high-verify = "sky_high.dataset.verify_dataset:main"
 sky-high-ground = "sky_high.live_client:main"
+sky-high-eval = "sky_high.unseen_eval:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
