@@ -368,3 +368,78 @@ def test_dedup_ambiguous_max_per_app_and_sandbox_fixtures(tmp_path: Path) -> Non
     )
     assert exp["train_samples"] <= 3
     assert exp["val_samples"] >= 1
+
+
+def test_v7_taskbar_retagging_icon_prompts_and_sandbox_pages(tmp_path: Path) -> None:
+    from sky_high.dataset.collect_batch4_v7 import sanitize_and_seed_raw_v7
+    from sky_high.dataset.prompts import build_prompt, friendly_app_name
+    from sky_high.dataset.v7_sandbox_pages import ensure_v7_sandbox
+
+    assert friendly_app_name("explorer.exe", "Windows Taskbar") == "Windows Taskbar"
+    pages = ensure_v7_sandbox(tmp_path / "v7_sb")
+    assert len(pages) == 6
+    assert all(p.exists() and "SkyHighV7" in p.read_text(encoding="utf-8") for p in pages)
+
+    # Icon & taskbar prompt formatting returns valid coordinate instructions
+    p1 = build_prompt(
+        control_name="Calculator - 1 running window",
+        control_type="ButtonControl",
+        app_name="explorer.exe",
+        sample_id="tb_probe_0",
+        window_title="Windows Taskbar",
+    )
+    p2 = build_prompt(
+        control_name="Settings",
+        control_type="ButtonControl",
+        app_name="msedge.exe",
+        sample_id="icon_probe_1",
+        window_title="SkyHighV7 Webmail",
+    )
+    assert "Return only normalized [0-1000] JSON coordinates." in p1
+    assert "Return only normalized [0-1000] JSON coordinates." in p2
+
+    src = tmp_path / "raw_v6"
+    dst = tmp_path / "raw_v7"
+    (src / "images").mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (640, 480), color=(20, 30, 40)).save(src / "images/a.png")
+    box = BoundingBox(left=10, top=10, right=60, bottom=50)
+    rows = [
+        RawSample(
+            sample_id="bad_0",
+            session_id="harv_20261221T142117_6fdb5e",
+            timestamp_utc="2026-12-21T14:21:17Z",
+            source_mode="uia_harvester",
+            image_path="images/a.png",
+            image_width=640,
+            image_height=480,
+            app_name="explorer.exe",
+            control_name="Manage",
+            control_type="ButtonControl",
+            bbox=box,
+            click_point=box.center,
+        ),
+        RawSample(
+            sample_id="tb_0",
+            session_id="harv_20261223T122104_98e084",
+            timestamp_utc="2026-12-23T12:21:04Z",
+            source_mode="uia_harvester",
+            image_path="images/a.png",
+            image_width=640,
+            image_height=480,
+            app_name="opera.exe",
+            window_title="Opera",
+            control_name="Action Center, New notifications (Off)",
+            control_type="ButtonControl",
+            bbox=box,
+            click_point=box.center,
+        ),
+    ]
+    (src / "records.jsonl").write_text("\n".join(r.model_dump_json() for r in rows) + "\n", encoding="utf-8")
+
+    info = sanitize_and_seed_raw_v7(source_dir=src, target_dir=dst)
+    assert info["dropped"] == 1
+    assert info["retagged_taskbar"] == 1
+    seeded = [RawSample.model_validate_json(l) for l in (dst / "records.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(seeded) == 1
+    assert seeded[0].app_name == "explorer.exe"
+    assert seeded[0].window_title == "Windows Taskbar"

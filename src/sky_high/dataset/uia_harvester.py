@@ -249,10 +249,13 @@ def harvest_window(
 
         with auto.UIAutomationInitializerInThread():
             ctrls, app_name, window_title, window_bbox, dpi_scale = _resolve_target_controls(auto, target)
+            ctrl_sources: list[tuple[object, str, str]] = [
+                (ctrl, app_name, window_title) for ctrl in ctrls
+            ]
             if include_taskbar and full_screen and target not in ("desktop", "taskbar"):
                 tray = auto.Control(ClassName="Shell_TrayWnd")
                 if tray.Exists(0.2, 0.05):
-                    ctrls = [*ctrls, tray]
+                    ctrl_sources.append((tray, "explorer.exe", "Windows Taskbar"))
             capture_region = None if (full_screen or window_bbox is None) else window_bbox
             cap = capture_screen(region=capture_region)
             cap_bbox = BoundingBox(
@@ -262,18 +265,20 @@ def harvest_window(
                 bottom=cap.origin_y + cap.height,
             )
             controls: list[dict[str, object]] = []
-            for ctrl in ctrls:
+            for ctrl, src_app, src_title in ctrl_sources:
                 remaining = max_elements - len(controls)
                 if remaining <= 0:
                     break
-                controls.extend(
-                    extract_uia_controls(
-                        ctrl,
-                        capture_bbox=cap_bbox,
-                        max_depth=max_depth,
-                        max_elements=remaining,
-                    )
+                extracted = extract_uia_controls(
+                    ctrl,
+                    capture_bbox=cap_bbox,
+                    max_depth=max_depth,
+                    max_elements=remaining,
                 )
+                for item in extracted:
+                    item["app_name"] = src_app
+                    item["window_title"] = src_title
+                controls.extend(extracted)
     finally:
         if did_minimize:
             restore_all_windows()
@@ -298,8 +303,8 @@ def harvest_window(
                 origin_x=cap.origin_x,
                 origin_y=cap.origin_y,
                 dpi_scale=dpi_scale,
-                app_name=app_name,
-                window_title=window_title,
+                app_name=str(item.get("app_name", app_name)),
+                window_title=str(item.get("window_title", window_title)),
                 window_bbox=window_bbox,
                 control_name=str(item["control_name"]),
                 control_type=str(item["control_type"]),

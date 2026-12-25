@@ -65,6 +65,8 @@ def friendly_app_name(app_name: str, window_title: str = "") -> str:
             return "Calculator"
         return ""
     if key == "explorer.exe":
+        if "taskbar" in title_l:
+            return "Windows Taskbar"
         if any(tok in title_l for tok in ("control panel", "programs and features", "ease of access")):
             return "Control Panel"
         if title_l.startswith("desktop"):
@@ -73,6 +75,54 @@ def friendly_app_name(app_name: str, window_title: str = "") -> str:
     if key in _FRIENDLY_APP_NAMES:
         return _FRIENDLY_APP_NAMES[key]
     return app_name.removesuffix(".exe").strip()
+
+
+_ICON_BUTTON_NAMES = frozenset(
+    {
+        "archive",
+        "back",
+        "bookmark",
+        "compose",
+        "delete",
+        "download",
+        "extensions menu",
+        "filter",
+        "forward",
+        "fullscreen",
+        "like",
+        "mute",
+        "notifications",
+        "play",
+        "refresh",
+        "reload",
+        "search",
+        "settings",
+        "share",
+        "sidebar setup",
+        "star",
+    }
+)
+
+
+def _format_taskbar_or_icon_action(clean_name: str, control_type: str, digest: int, window_title: str) -> str | None:
+    """Return natural icon/taskbar phrasings for a fraction of taskbar and icon-only controls."""
+    lower = clean_name.lower()
+    if "taskbar" in window_title.lower() and " - " in clean_name and "running window" in lower:
+        app_short = clean_name.split(" - ", 1)[0].strip()
+        if app_short and digest % 3 == 0:
+            variants = (
+                f"Click the '{app_short}' taskbar icon",
+                f"Open '{app_short}' from the taskbar",
+                f"Switch to '{app_short}' on the taskbar",
+            )
+            return variants[(digest >> 4) % len(variants)]
+    if control_type == "ButtonControl" and lower in _ICON_BUTTON_NAMES and digest % 3 == 1:
+        variants = (
+            f"Click the '{clean_name}' icon",
+            f"Tap the {lower} icon",
+        )
+        return variants[(digest >> 4) % len(variants)]
+    return None
 
 
 def build_prompt(
@@ -89,7 +139,9 @@ def build_prompt(
         ("Click '{name}'", "Select '{name}'", "Target '{name}'"),
     )
     digest = int(hashlib.sha256(f"{sample_id}:{clean_name}".encode("utf-8")).hexdigest(), 16)
-    action = templates[digest % len(templates)].format(name=clean_name)
+    action = _format_taskbar_or_icon_action(clean_name, control_type, digest, window_title)
+    if action is None:
+        action = templates[digest % len(templates)].format(name=clean_name)
 
     app_label = friendly_app_name(app_name, window_title=window_title)
     if app_label and digest % 2 == 0:
